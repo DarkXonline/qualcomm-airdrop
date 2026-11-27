@@ -15,9 +15,9 @@
     "zero_missing_stock_symbols": true
   },
   "built": {
-    "file": "work/out/qca_cld3_peach_v2-awdl.ko",
-    "file_size": 20487416,
-    "sha256": "574ef0b0865218e8e7953b0c1fea4c46a80b7c36495b2fc05574cf7778c2ca33",
+    "file": "/var/lib/sandboxed-node/aacb8e22-2b58-44bf-8654-907f4e67cc59/out/qca_cld3_peach_v2-awdl.ko",
+    "file_size": 20486560,
+    "sha256": "f266e9e8632343b9448b9ce79596c3fb53c383532f46bde4825ca70f975fe95c",
     "comment": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
     "vermagic": "6.6.46-android15-8-maybe-dirty-4k SMP preempt mod_unload modversions aarch64",
     "name": "qca_cld3_peach_v2",
@@ -36,8 +36,8 @@
         168
       ]
     },
-    "versions_count": 588,
-    "undefined_count": 587,
+    "versions_count": 587,
+    "undefined_count": 586,
     "cfi_undefined": [],
     "signature_trailer_present": false
   },
@@ -51,7 +51,6 @@
   "symvers_crc_mismatches": {},
   "stock_crc_mismatches": {},
   "extra_symbols_vs_stock_in_symvers": [
-    "dev_close",
     "kstrtobool"
   ],
   "missing_symbols_vs_stock": []
