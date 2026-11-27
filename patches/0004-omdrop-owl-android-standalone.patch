@@ -219,7 +219,7 @@ index 0000000..e0f488a
 +    let tmp = path.with_extension("tmp");
 +    let mut body = String::new();
 +    for p in peers {
-+        body.push_str(&format!("{}\n", p.addr));
++        body.push_str(&format!("{}\n", p.mac));
 +    }
 +    if std::fs::write(&tmp, body).is_ok() {
 +        let _ = std::fs::rename(&tmp, path);
@@ -298,8 +298,8 @@ index 0000000..e0f488a
 +                        .map(|p| {
 +                            format!(
 +                                "{} ({}%{}, name={:?}, rssi={:?})",
-+                                p.addr,
-+                                p.addr.link_local(),
++                                p.mac,
++                                p.mac.link_local(),
 +                                args.tap,
 +                                p.name,
 +                                p.rssi
