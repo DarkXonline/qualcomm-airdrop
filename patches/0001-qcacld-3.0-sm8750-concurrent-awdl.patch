@@ -67,7 +67,7 @@ index 0000000..dc45f1b
 +#endif /* _WLAN_AWDL_API_H_ */
 diff --git a/core/hdd/src/wlan_hdd_awdl.h b/core/hdd/src/wlan_hdd_awdl.h
 new file mode 100644
-index 0000000..916b6b0
+index 0000000..3540d4d
 --- /dev/null
 +++ b/core/hdd/src/wlan_hdd_awdl.h
 @@ -0,0 +1,510 @@
@@ -271,7 +271,7 @@ index 0000000..916b6b0
 +		pr_err("AWDL: arm TX bridge failed (%d)\n", ret);
 +
 +	netif_carrier_on(adapter->dev);
-+	netif_tx_wake_queue(netdev_get_tx_queue(adapter->dev, 0));
++	netif_tx_wake_all_queues(adapter->dev);
 +	pr_info("AWDL: %s UP on freq=%u MHz mac=%pM\n",
 +		adapter->dev->name, freq, adapter->mac_addr.bytes);
 +}
@@ -807,7 +807,7 @@ index 84eb6d5..9377b62 100644
 +}
 diff --git a/core/wma/src/wma_awdl_bridge.h b/core/wma/src/wma_awdl_bridge.h
 new file mode 100644
-index 0000000..d7204ec
+index 0000000..b3481da
 --- /dev/null
 +++ b/core/wma/src/wma_awdl_bridge.h
 @@ -0,0 +1,958 @@
@@ -1025,7 +1025,7 @@ index 0000000..d7204ec
 +	if (awdl_bridge_queue_stopped && awdl_bridge_dev &&
 +	    atomic64_read(&awdl_tx_pending) < (cap / 2u)) {
 +		awdl_bridge_queue_stopped = false;
-+		netif_tx_wake_queue(netdev_get_tx_queue(awdl_bridge_dev, 0));
++		netif_tx_wake_all_queues(awdl_bridge_dev);
 +	}
 +}
 +

@@ -1,11 +1,36 @@
+diff --git a/crates/owly-awdl/src/frame.rs b/crates/owly-awdl/src/frame.rs
+index 95e80d7..a969bcd 100644
+--- a/crates/owly-awdl/src/frame.rs
++++ b/crates/owly-awdl/src/frame.rs
+@@ -315,6 +315,16 @@ pub fn data_frame(src: MacAddr, dst: MacAddr, seq: u16, awdl_seq: u16, packet: &
+     out
+ }
+ 
++/// AWDL-13: a QoS data frame (TID 0, single MSDU) carrying one IPv6 packet,
++/// required by WCN7851 `wma_awdl_bridge` and Broadcom `brcmfmac` AWDL decap.
++pub fn qos_data_frame(src: MacAddr, dst: MacAddr, seq: u16, awdl_seq: u16, packet: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(HEADER_LEN + 2 + DATA_HEADER_LEN + packet.len());
++    put_header(&mut out, fc::QOS_DATA, dst, src, seq);
++    out.le16(0x0000); // QoS control: TID 0, normal ACK, single MSDU
++    put_msdu(&mut out, awdl_seq, packet);
++    out
++}
++
+ /// The bytes one packet adds to an A-MSDU, less the up to 3 bytes of
+ /// padding that may come before it.
+ pub fn amsdu_subframe_len(packet_len: usize) -> usize {
 diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
-index 48050e2..190a6b4 100644
+index 48050e2..fdb7f76 100644
 --- a/crates/owly-awdl/src/node.rs
 +++ b/crates/owly-awdl/src/node.rs
-@@ -120,6 +120,10 @@ pub struct Config {
+@@ -120,6 +120,14 @@ pub struct Config {
      pub neighbour_echo: bool,
      /// Most peers tracked: [`MAX_PEERS`] by default.
      pub max_peers: usize,
++    /// Emit single-MSDU data frames as QoS Data (`0x0088`) instead of plain
++    /// Data (`0x0008`). Required by WCN7851 `wma_awdl_bridge` and Broadcom
++    /// `brcmfmac` AWDL decap.
++    pub qos_data: bool,
 +    /// Accept PSF-only peers (e.g. Broadcom firmware-native `omdrop-awdl`,
 +    /// which emits PSFs with Election v2 + Channel Sequence + Version TLVs
 +    /// without separate MIFs) as valid peers.
@@ -13,15 +38,16 @@ index 48050e2..190a6b4 100644
      /// Send each broadcast or multicast frame as one unicast copy per peer,
      /// for radios whose firmware never sends group frames from an ad-hoc
      /// cell and resets when its queue stalls (Intel 8265).
-@@ -142,6 +146,7 @@ impl Config {
+@@ -142,6 +150,8 @@ impl Config {
              rssi_threshold: Some(-65),
              neighbour_echo: true,
              max_peers: MAX_PEERS,
++            qos_data: false,
 +            accept_psf_peers: false,
              unicast_groups: false,
          }
      }
-@@ -438,7 +443,10 @@ impl Node {
+@@ -438,7 +448,10 @@ impl Node {
          if rssi.is_some() {
              peer.rssi = rssi;
          }
@@ -33,6 +59,33 @@ index 48050e2..190a6b4 100644
          if let Some(s) = advert.sync {
              peer.sync_offset_us =
                  Some(self.clock.error_tu(now, s.next_tu, s.aw_counter) * TU as i64);
+@@ -778,8 +791,11 @@ impl Node {
+             let seq = self.next_seq();
+             let awdl_seq = self.awdl_seq;
+             self.awdl_seq = self.awdl_seq.wrapping_add(1);
+-            let bytes =
+-                frame::data_frame(self.cfg.addr, q.packet.dst, seq, awdl_seq, &q.packet.data);
++            let bytes = if self.cfg.qos_data {
++                frame::qos_data_frame(self.cfg.addr, q.packet.dst, seq, awdl_seq, &q.packet.data)
++            } else {
++                frame::data_frame(self.cfg.addr, q.packet.dst, seq, awdl_seq, &q.packet.data)
++            };
+             self.stats.tx_multicast += 1;
+             *sent += 1;
+             out.push(Action::Transmit {
+@@ -841,7 +857,11 @@ impl Node {
+             let awdl_seq = self.awdl_seq;
+             self.awdl_seq = self.awdl_seq.wrapping_add(batch.len() as u16);
+             let bytes = if batch.len() == 1 {
+-                frame::data_frame(self.cfg.addr, dst, seq, awdl_seq, &batch[0].packet.data)
++                if self.cfg.qos_data {
++                    frame::qos_data_frame(self.cfg.addr, dst, seq, awdl_seq, &batch[0].packet.data)
++                } else {
++                    frame::data_frame(self.cfg.addr, dst, seq, awdl_seq, &batch[0].packet.data)
++                }
+             } else {
+                 let packets: Vec<&[u8]> = batch.iter().map(|q| q.packet.data.as_slice()).collect();
+                 self.stats.tx_amsdu += 1;
 diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
 index e36ee90..2ce3cc1 100644
 --- a/crates/owly-cli/src/airdrop.rs
@@ -313,10 +366,10 @@ index d2bcdd3..3a5b2d9 100644
      match result {
 diff --git a/crates/owly-cli/src/standalone.rs b/crates/owly-cli/src/standalone.rs
 new file mode 100644
-index 0000000..424c54e
+index 0000000..6e8056d
 --- /dev/null
 +++ b/crates/owly-cli/src/standalone.rs
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,211 @@
 +//! Direct userspace AWDL runner on a pre-existing monitor interface (e.g.
 +//! `awdlmon0` on Android / WCN7851) without D-Bus, Polkit or nl80211.
 +
@@ -450,6 +503,7 @@ index 0000000..424c54e
 +    let mut cfg = Config::new(mac, &name, RadioConstraints { channel, presence });
 +    cfg.no_ack = args.no_ack;
 +    cfg.rssi_threshold = args.rssi_min;
++    cfg.qos_data = true;
 +    cfg.accept_psf_peers = true;
 +
 +    let (peers_tx, mut peers_rx) = watch::channel::<Vec<PeerInfo>>(Vec::new());
