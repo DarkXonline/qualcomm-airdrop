@@ -61,6 +61,15 @@ export LD="$CLANG_DIR/bin/ld.lld"
 
 KBUILD_OUT="$WORK_DIR/kbuild-out"
 cp "$REPO_ROOT/stock-artifacts/razr_kernel.config" "$KBUILD_OUT/.config"
+# Merge Motorola's sun_perf + moto-sun + moto-sun-leap mixed-build vendor fragments
+# (CRITICAL: sets CONFIG_CFG80211=m, CONFIG_NL80211_TESTMODE=y, CONFIG_QCOM_VA_MINIDUMP=m,
+# CONFIG_QCOM_RPROC_COMMON=m, etc. Without CONFIG_NL80211_TESTMODE=y, struct cfg80211_ops
+# shrinks from 1032 to 1016 bytes and shifts all ops pointers by 16 bytes at runtime!)
+cat \
+  "$REPO_ROOT/stock-artifacts/sun_perf.config" \
+  "$REPO_ROOT/stock-artifacts/moto-sun.config" \
+  "$REPO_ROOT/stock-artifacts/moto-sun-leap.config" \
+  >> "$KBUILD_OUT/.config"
 sed -i 's|^CONFIG_LOCALVERSION_AUTO=y|# CONFIG_LOCALVERSION_AUTO is not set|' "$KBUILD_OUT/.config"
 sed -i 's|^CONFIG_MODULE_SIG_ALL=y|# CONFIG_MODULE_SIG_ALL is not set|' "$KBUILD_OUT/.config"
 sed -i 's|^CONFIG_UNUSED_KSYMS_WHITELIST=.*|CONFIG_UNUSED_KSYMS_WHITELIST=""|' "$KBUILD_OUT/.config"

@@ -175,7 +175,17 @@ def main():
     bzl = load_bzl_data(qcacld / "wlan_qcacld3_modules.bzl")
     defconfig = qcacld / f"configs/{args.target}_{args.variant}_{args.chipset}_defconfig"
 
-    overrides = {}
+    overrides = {
+        # Inherit cnss2 sun_gki_defconfig out-of-tree Kconfig symbols that
+        # Kleaf propagates via ddk_module(deps = ["//vendor/qcom/opensource/wlan/platform:sun_perf_cnss2"])
+        # and that are checked in configs/config_to_feature.h despite not being in qcacld-3.0/Kconfig:
+        "CONFIG_CNSS2_SSR_DRIVER_DUMP": "y",
+        "CONFIG_CNSS_HW_SECURE_DISABLE": "y",
+        "CONFIG_CNSS_HW_SECURE_SMEM": "y",
+        "CONFIG_CNSS2_SMMU_DB_SUPPORT": "y",
+        "CONFIG_CNSS2_QMI": "y",
+        "CONFIG_NL80211_TESTMODE": "y",
+    }
     if args.disable_panic_on_bug:
         overrides["CONFIG_PANIC_ON_BUG"] = "n"
         overrides["CONFIG_WLAN_WARN_ON_ASSERT"] = "n"
@@ -238,7 +248,6 @@ def main():
         "",
         "ccflags-y += -Wno-format -D__ANDROID_COMMON_KERNEL__",
         "ccflags-y += -DCONFIG_IPA3=1 -DCONFIG_IPA_WDI_UNIFIED_API=1 -DCONFIG_GSI=1 -DCONFIG_CNSS2=1",
-        "ccflags-y += -DCONFIG_ARM_SMMU_MODULE=1 -DCONFIG_QCOM_IOMMU_UTIL_MODULE=1 -DCONFIG_QCOM_VA_MINIDUMP_MODULE=1 -DCONFIG_SCHED_WALT_MODULE=1",
         "ccflags-y += -include $(src)/configs/ddk_autoconf.h",
         "ccflags-y += -include $(src)/configs/default_config.h",
         "ccflags-y += -include $(src)/configs/config_to_feature.h",
