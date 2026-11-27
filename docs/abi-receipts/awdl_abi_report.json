@@ -15,9 +15,9 @@
     "zero_missing_stock_symbols": true
   },
   "built": {
-    "file": "/var/lib/sandboxed-node/aacb8e22-2b58-44bf-8654-907f4e67cc59/out/qca_cld3_peach_v2-awdl.ko",
-    "file_size": 20486560,
-    "sha256": "f266e9e8632343b9448b9ce79596c3fb53c383532f46bde4825ca70f975fe95c",
+    "file": "/var/lib/sandboxed-node/2daec26d-f79a-41d7-9402-115a469b4cbf/razr60-ultra-pif/work/out/qca_cld3_peach_v2-awdl.ko",
+    "file_size": 20486568,
+    "sha256": "dd13831f6b1af84432a2330934cbcdd249614f362359d129136e2e5b9a3c25a1",
     "comment": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
     "vermagic": "6.6.46-android15-8-maybe-dirty-4k SMP preempt mod_unload modversions aarch64",
     "name": "qca_cld3_peach_v2",
