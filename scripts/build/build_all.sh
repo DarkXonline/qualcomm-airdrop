@@ -82,8 +82,8 @@ make -C "$WORK_DIR/src/kernel-msm" O="$KBUILD_OUT" \
   HOSTLDFLAGS="-L$BT_DIR/lib64 -Wl,-rpath,$BT_DIR/lib64" \
   olddefconfig
 
-# prepare + scripts builds modpost/genksyms/asm-offsets; ignore resolve_btfids (unused for external .ko without vmlinux)
-make -C "$WORK_DIR/src/kernel-msm" O="$KBUILD_OUT" -j"$JOBS" \
+# prepare + scripts builds modpost/genksyms/asm-offsets; pass -k so missing host zlib.h in resolve_btfids does not abort make before modpost/asm-offsets finish
+make -k -C "$WORK_DIR/src/kernel-msm" O="$KBUILD_OUT" -j"$JOBS" \
   ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION="" \
   HOSTCC="$CC" HOSTCFLAGS="-I$BT_DIR/include" \
   HOSTLDFLAGS="-L$BT_DIR/lib64 -Wl,-rpath,$BT_DIR/lib64" \
@@ -148,11 +148,10 @@ fi
 # 5. Gate 2 AWDL
 if [[ "${BUILD_AWDL:-1}" == "1" ]]; then
   AWDL_SRC="$WORK_DIR/src/moto-wlan-awdl"
-  if [[ ! -d "$AWDL_SRC" ]]; then
-    cp -a "$WORK_DIR/src/moto-wlan" "$AWDL_SRC"
-    git -C "$AWDL_SRC/qcacld-3.0" apply "$REPO_ROOT/patches/0001-qcacld-3.0-sm8750-concurrent-awdl.patch"
-    git -C "$AWDL_SRC/qca-wifi-host-cmn" apply "$REPO_ROOT/patches/0002-qca-wifi-host-cmn-peach-awdl-mon-coexist.patch"
-  fi
+  rm -rf "$AWDL_SRC"
+  cp -a "$WORK_DIR/src/moto-wlan" "$AWDL_SRC"
+  git -C "$AWDL_SRC/qcacld-3.0" apply "$REPO_ROOT/patches/0001-qcacld-3.0-sm8750-concurrent-awdl.patch"
+  git -C "$AWDL_SRC/qca-wifi-host-cmn" apply "$REPO_ROOT/patches/0002-qca-wifi-host-cmn-peach-awdl-mon-coexist.patch"
   build_variant awdl "$AWDL_SRC" \
     "$OUT_DIR/qca_cld3_peach_v2-awdl.ko" \
     "$OUT_DIR/awdl_abi_report.json"

@@ -1,0 +1,325 @@
+diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
+index e36ee90..6075c94 100644
+--- a/crates/owly-cli/src/airdrop.rs
++++ b/crates/owly-cli/src/airdrop.rs
+@@ -39,6 +39,7 @@ const AIRDROP_PORT: u16 = 8770;
+ /// (docs/implementation.md, NET-4). A host firewall that blocks the
+ /// port is the first reason a phone never lists us.
+ const RECEIVE_PORT: u16 = 8771;
++const STANDALONE_PEERS_FILE: &str = "/data/local/tmp/awdl/peers.txt";
+ 
+ /// Where and as whom: the flags every AirDrop command takes.
+ #[derive(clap::Args)]
+@@ -127,10 +128,15 @@ impl On {
+ pub async fn receive(bus: Option<&str>, args: ReceiveArgs) -> Result<ExitCode, String> {
+     let (iface, name) = args.on.resolve().map_err(|e| e.to_string())?;
+     let announce = match Lease::find(bus, &iface.name).await {
+-        Ok(lease) => lease.link.announce,
++        Ok(lease) => lease.announce(),
+         Err(e) => {
+-            eprintln!("not announcing as the radio asks: {e}");
+-            None
++            if std::path::Path::new(STANDALONE_PEERS_FILE).exists() {
++                eprintln!("using fixed-channel mDNS burst for standalone AWDL");
++                Some(Announce::FIXED)
++            } else {
++                eprintln!("not announcing as the radio asks: {e}");
++                None
++            }
+         }
+     };
+     run_receiver(&iface, name, burst(announce), args)
+@@ -302,17 +308,47 @@ impl Interface {
+     }
+ }
+ 
+-/// owlyd's lease on the interface we're on, when there's one.
+-struct Lease {
+-    radio: RadioProxy<'static>,
+-    link: LinkInfo,
++/// owlyd's lease on the interface we're on, when there's one, or a standalone peers file.
++enum Lease {
++    Dbus {
++        radio: RadioProxy<'static>,
++        link: LinkInfo,
++    },
++    Standalone {
++        path: PathBuf,
++        announce: Option<Announce>,
++    },
+ }
+ 
+ impl Lease {
++    fn announce(&self) -> Option<Announce> {
++        match self {
++            Lease::Dbus { link, .. } => link.announce,
++            Lease::Standalone { announce, .. } => *announce,
++        }
++    }
++
+     /// Why there's none when owlyd can't be reached, holds no lease, or
+     /// leases another interface: on a link no Owly radio set up, such as
+     /// the veth harness, or from an owlyd older than this owly.
+     async fn find(bus: Option<&str>, iface: &str) -> Result<Lease, String> {
++        match Self::find_dbus(bus, iface).await {
++            Ok(lease) => Ok(lease),
++            Err(e) => {
++                let path = PathBuf::from(STANDALONE_PEERS_FILE);
++                if path.exists() {
++                    Ok(Lease::Standalone {
++                        path,
++                        announce: Some(Announce::FIXED),
++                    })
++                } else {
++                    Err(e)
++                }
++            }
++        }
++    }
++
++    async fn find_dbus(bus: Option<&str>, iface: &str) -> Result<Lease, String> {
+         let conn = api::connect(bus)
+             .await
+             .map_err(|e| format!("owlyd can't be reached ({e})"))?;
+@@ -327,16 +363,25 @@ impl Lease {
+                 link.interface
+             ));
+         }
+-        Ok(Lease { radio, link })
++        Ok(Lease::Dbus { radio, link })
+     }
+ 
+     /// The AWDL peers the radio hears now.
+     async fn peers(&self) -> Vec<MacAddr> {
+-        let peers = self.radio.peers().await.unwrap_or_default();
+-        peers
+-            .iter()
+-            .filter_map(|p| p.get("mac")?.downcast_ref::<String>().ok()?.parse().ok())
+-            .collect()
++        match self {
++            Lease::Dbus { radio, .. } => {
++                let peers = radio.peers().await.unwrap_or_default();
++                peers
++                    .iter()
++                    .filter_map(|p| p.get("mac")?.downcast_ref::<String>().ok()?.parse().ok())
++                    .collect()
++            }
++            Lease::Standalone { path, .. } => std::fs::read_to_string(path)
++                .unwrap_or_default()
++                .lines()
++                .filter_map(|l| l.trim().parse().ok())
++                .collect(),
++        }
+     }
+ }
+ 
+diff --git a/crates/owly-cli/src/main.rs b/crates/owly-cli/src/main.rs
+index d2bcdd3..3a5b2d9 100644
+--- a/crates/owly-cli/src/main.rs
++++ b/crates/owly-cli/src/main.rs
+@@ -20,6 +20,7 @@ mod bluez;
+ mod capture;
+ mod doctor;
+ mod radio;
++mod standalone;
+ mod test_card;
+ mod wifi;
+ 
+@@ -57,6 +58,8 @@ enum Command {
+     TestCard(test_card::Args),
+     /// Record an AWDL session with a phone for tests/captures (root).
+     Capture(capture::Args),
++    /// Run native userspace AWDL directly on an existing monitor interface (no D-Bus/nl80211).
++    Standalone(standalone::Args),
+ }
+ 
+ #[derive(Subcommand)]
+@@ -98,6 +101,7 @@ fn main() -> ExitCode {
+             Command::Browse(args) => airdrop::browse(bus, args).await,
+             Command::TestCard(args) => test_card::run(bus, args).await,
+             Command::Capture(args) => capture::run(args).await,
++            Command::Standalone(args) => standalone::run(args).await,
+         }
+     });
+     match result {
+diff --git a/crates/owly-cli/src/standalone.rs b/crates/owly-cli/src/standalone.rs
+new file mode 100644
+index 0000000..e0f488a
+--- /dev/null
++++ b/crates/owly-cli/src/standalone.rs
+@@ -0,0 +1,175 @@
++//! Direct userspace AWDL runner on a pre-existing monitor interface (e.g.
++//! `awdlmon0` on Android / WCN7851) without D-Bus, Polkit or nl80211.
++
++use std::io;
++use std::path::PathBuf;
++use std::process::ExitCode;
++use std::time::Duration;
++
++use owly_awdl::{Channel, Config, MacAddr, PeerInfo, Presence, RadioConstraints};
++use owly_radio::native::Native;
++use tokio::signal::unix::{SignalKind, signal};
++use tokio::sync::watch;
++
++#[derive(clap::Args)]
++pub struct Args {
++    /// Existing radiotap monitor interface to capture and inject on.
++    #[arg(long, default_value = "awdlmon0")]
++    pub monitor: String,
++    /// TAP interface to create for IPv6 over AWDL.
++    #[arg(long, default_value = "awdl0")]
++    pub tap: String,
++    /// AWDL channel number (6, 44, 149) or centre frequency in MHz (2437, 5220, 5745).
++    #[arg(long, default_value_t = 6)]
++    pub channel: u32,
++    /// AWDL MAC address (defaults to the monitor interface's current MAC).
++    #[arg(long)]
++    pub mac: Option<String>,
++    /// Host name advertised in the AWDL ARPA TLV.
++    #[arg(long)]
++    pub name: Option<String>,
++    /// Presence mode: `fixed` (dedicated channel, all 16 slots) or `share` (social slots only).
++    #[arg(long, default_value = "fixed")]
++    pub presence: String,
++    /// Minimum peer RSSI in dBm (omit to accept peers at any RSSI).
++    #[arg(long, allow_hyphen_values = true)]
++    pub rssi_min: Option<i8>,
++    /// Require 802.11 ACK on unicast QoS Data (default true for WCN7851 bridge).
++    #[arg(long, default_value_t = false)]
++    pub no_ack: bool,
++    /// Optional file updated atomically with one valid peer MAC per line (`--peers-file`).
++    #[arg(long, default_value = "/data/local/tmp/awdl/peers.txt")]
++    pub peers_file: PathBuf,
++    /// Stop automatically after this many seconds (0 = until Ctrl-C / SIGTERM).
++    #[arg(long = "for", value_name = "SECONDS", default_value_t = 0)]
++    pub duration: u64,
++}
++
++fn parse_channel(val: u32) -> Result<Channel, String> {
++    if val <= u8::MAX as u32 {
++        let ch = Channel(val as u8);
++        if ch.freq_mhz().is_some() {
++            return Ok(ch);
++        }
++    }
++    Channel::from_freq_mhz(val).ok_or_else(|| format!("unsupported AWDL channel/MHz {val}"))
++}
++
++fn read_iface_mac(iface: &str) -> io::Result<MacAddr> {
++    let text = std::fs::read_to_string(format!("/sys/class/net/{iface}/address"))?;
++    text.trim()
++        .parse::<MacAddr>()
++        .map_err(|_| io::Error::other(format!("invalid MAC on {iface}: {}", text.trim())))
++}
++
++fn write_peers_file(path: &PathBuf, peers: &[PeerInfo]) {
++    if let Some(parent) = path.parent() {
++        let _ = std::fs::create_dir_all(parent);
++    }
++    let tmp = path.with_extension("tmp");
++    let mut body = String::new();
++    for p in peers {
++        body.push_str(&format!("{}\n", p.addr));
++    }
++    if std::fs::write(&tmp, body).is_ok() {
++        let _ = std::fs::rename(&tmp, path);
++    }
++}
++
++pub async fn run(args: Args) -> Result<ExitCode, String> {
++    let channel = parse_channel(args.channel)?;
++    let presence = match args.presence.as_str() {
++        "fixed" => Presence::Fixed,
++        "share" | "shared" => Presence::Share,
++        other => return Err(format!("presence must be 'fixed' or 'share', not {other:?}")),
++    };
++    let mac = match &args.mac {
++        Some(s) => s
++            .parse::<MacAddr>()
++            .map_err(|_| format!("bad MAC address {s:?}"))?,
++        None => read_iface_mac(&args.monitor).map_err(|e| e.to_string())?,
++    };
++    let name = match args.name {
++        Some(n) => n,
++        None => nix::unistd::gethostname()
++            .map(|s| s.to_string_lossy().into_owned())
++            .unwrap_or_else(|_| "Razr-60-Ultra".into()),
++    };
++
++    let mut cfg = Config::new(mac, &name, RadioConstraints { channel, presence });
++    cfg.no_ack = args.no_ack;
++    cfg.rssi_threshold = args.rssi_min;
++
++    let (peers_tx, mut peers_rx) = watch::channel::<Vec<PeerInfo>>(Vec::new());
++    write_peers_file(&args.peers_file, &[]);
++
++    let node = Native::start(&args.monitor, &args.tap, cfg, peers_tx)
++        .map_err(|e| format!("failed to start native AWDL on {}/{}: {e}", args.monitor, args.tap))?;
++    let mut failed = node.failed();
++
++    eprintln!(
++        "{} is up on {} (ch {} / {} MHz, {:?}): {}%{} ({}) name={:?}",
++        args.tap,
++        args.monitor,
++        channel.0,
++        channel.freq_mhz().unwrap_or(0),
++        presence,
++        mac.link_local(),
++        args.tap,
++        mac,
++        name
++    );
++
++    let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
++    let deadline = if args.duration > 0 {
++        Some(tokio::time::Instant::now() + Duration::from_secs(args.duration))
++    } else {
++        None
++    };
++
++    let code = loop {
++        tokio::select! {
++            _ = tokio::signal::ctrl_c() => break ExitCode::SUCCESS,
++            _ = term.recv() => break ExitCode::SUCCESS,
++            () = async {
++                match deadline {
++                    Some(d) => tokio::time::sleep_until(d).await,
++                    None => std::future::pending::<()>().await,
++                }
++            } => break ExitCode::SUCCESS,
++            Ok(()) = peers_rx.changed() => {
++                let now = peers_rx.borrow_and_update().clone();
++                write_peers_file(&args.peers_file, &now);
++                if now.is_empty() {
++                    eprintln!("peers: none");
++                } else {
++                    let desc: Vec<String> = now
++                        .iter()
++                        .map(|p| {
++                            format!(
++                                "{} ({}%{}, name={:?}, rssi={:?})",
++                                p.addr,
++                                p.addr.link_local(),
++                                args.tap,
++                                p.name,
++                                p.rssi
++                            )
++                        })
++                        .collect();
++                    eprintln!("peers: {}", desc.join(", "));
++                }
++            }
++            Ok(()) = failed.changed() => {
++                if let Some(reason) = failed.borrow_and_update().clone() {
++                    eprintln!("owly standalone: radio stopped: {reason}");
++                    break ExitCode::from(1);
++                }
++            }
++        }
++    };
++
++    eprintln!("stopping {}...", args.tap);
++    let _ = std::fs::remove_file(&args.peers_file);
++    node.stop();
++    Ok(code)
++}

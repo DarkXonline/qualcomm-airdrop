@@ -22,8 +22,11 @@ rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
 SRC_DIR="$WORK_DIR/src/omdrop-owl"
 if [[ ! -d "$SRC_DIR/.git" ]]; then
   git clone --depth 1 "$OMDROP_OWL_URL" "$SRC_DIR"
-  git -C "$SRC_DIR" apply "$REPO_ROOT/patches/0003-omdrop-owl-musl-renameat2.patch"
 fi
+git -C "$SRC_DIR" reset --hard HEAD
+git -C "$SRC_DIR" clean -fd
+git -C "$SRC_DIR" apply "$REPO_ROOT/patches/0003-omdrop-owl-musl-renameat2.patch"
+git -C "$SRC_DIR" apply "$REPO_ROOT/patches/0004-omdrop-owl-android-standalone.patch"
 
 CLANG_BIN="${CLANG_BIN:-$(command -v clang-18 || command -v clang)}"
 AR_BIN="${AR_BIN:-$(command -v llvm-ar-18 || command -v llvm-ar)}"
