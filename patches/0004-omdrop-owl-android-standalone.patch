@@ -1,8 +1,52 @@
+diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
+index 48050e2..190a6b4 100644
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -120,6 +120,10 @@ pub struct Config {
+     pub neighbour_echo: bool,
+     /// Most peers tracked: [`MAX_PEERS`] by default.
+     pub max_peers: usize,
++    /// Accept PSF-only peers (e.g. Broadcom firmware-native `omdrop-awdl`,
++    /// which emits PSFs with Election v2 + Channel Sequence + Version TLVs
++    /// without separate MIFs) as valid peers.
++    pub accept_psf_peers: bool,
+     /// Send each broadcast or multicast frame as one unicast copy per peer,
+     /// for radios whose firmware never sends group frames from an ad-hoc
+     /// cell and resets when its queue stalls (Intel 8265).
+@@ -142,6 +146,7 @@ impl Config {
+             rssi_threshold: Some(-65),
+             neighbour_echo: true,
+             max_peers: MAX_PEERS,
++            accept_psf_peers: false,
+             unicast_groups: false,
+         }
+     }
+@@ -438,7 +443,10 @@ impl Node {
+         if rssi.is_some() {
+             peer.rssi = rssi;
+         }
+-        let up = peer.absorb(&advert, subtype == frame::subtype::MIF);
++        let up = peer.absorb(
++            &advert,
++            subtype == frame::subtype::MIF || self.cfg.accept_psf_peers,
++        );
+         if let Some(s) = advert.sync {
+             peer.sync_offset_us =
+                 Some(self.clock.error_tu(now, s.next_tu, s.aw_counter) * TU as i64);
 diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
-index e36ee90..6075c94 100644
+index e36ee90..2ce3cc1 100644
 --- a/crates/owly-cli/src/airdrop.rs
 +++ b/crates/owly-cli/src/airdrop.rs
-@@ -39,6 +39,7 @@ const AIRDROP_PORT: u16 = 8770;
+@@ -32,13 +32,15 @@ use tokio::io::AsyncBufReadExt;
+ use crate::bluez::{BluezAdvertiser, Registration};
+ 
+ /// Apple's receivers listen here (MDNS-1), and an AWDL peer with no mDNS
+-/// is tried here (DISC-5).
++/// is tried here (DISC-5); omdrop receivers on Linux listen on RECEIVE_PORT (8771).
+ const AIRDROP_PORT: u16 = 8770;
++const AIRDROP_PORTS: [u16; 2] = [8770, 8771];
+ 
+ /// Where we receive: the port omdrop's firewall rule opens on `awdl0`
  /// (docs/implementation.md, NET-4). A host firewall that blocks the
  /// port is the first reason a phone never lists us.
  const RECEIVE_PORT: u16 = 8771;
@@ -10,7 +54,7 @@ index e36ee90..6075c94 100644
  
  /// Where and as whom: the flags every AirDrop command takes.
  #[derive(clap::Args)]
-@@ -127,10 +128,15 @@ impl On {
+@@ -127,10 +129,15 @@ impl On {
  pub async fn receive(bus: Option<&str>, args: ReceiveArgs) -> Result<ExitCode, String> {
      let (iface, name) = args.on.resolve().map_err(|e| e.to_string())?;
      let announce = match Lease::find(bus, &iface.name).await {
@@ -29,6 +73,18 @@ index e36ee90..6075c94 100644
          }
      };
      run_receiver(&iface, name, burst(announce), args)
+@@ -215,9 +222,8 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+     let sender = Sender::new(sender::Config::new(name, random_service_id()?))?;
+     let target = match mac {
+         Some(mac) => {
+-            let addr =
+-                SocketAddrV6::new(parse_mac(&mac)?.link_local(), AIRDROP_PORT, 0, iface.index);
+-            let receiver = knock(&sender, addr, Duration::from_secs(seconds))
++            let peer_ip = parse_mac(&mac)?.link_local();
++            let (addr, receiver) = knock_ports(&sender, peer_ip, iface.index, Duration::from_secs(seconds))
+                 .await?
+                 .ok_or_else(|| io::Error::other("the receiver at that address doesn't list us"))?;
+             Listed {
 @@ -302,17 +308,47 @@ impl Interface {
      }
  }
@@ -113,6 +169,119 @@ index e36ee90..6075c94 100644
      }
  }
  
+@@ -408,32 +453,46 @@ async fn advertise(skip: bool) -> Option<Registration> {
+ /// iPhone opens its port only once our BLE advert has woken it: in legacy's
+ /// run that worked, 14.8 s after the advert started. Until then it refuses
+ /// the connection, or doesn't answer at all.
+-async fn knock(
++async fn knock_ports(
+     sender: &Sender,
+-    addr: SocketAddrV6,
++    ip: Ipv6Addr,
++    scope_id: u32,
+     limit: Duration,
+-) -> io::Result<Option<sender::Receiver>> {
++) -> io::Result<Option<(SocketAddrV6, sender::Receiver)>> {
+     let deadline = tokio::time::Instant::now() + limit;
+     let mut said = false;
++    let mut last_err: Option<io::Error> = None;
+     loop {
+-        let attempt = tokio::time::timeout_at(deadline, sender.discover(addr)).await;
+-        match attempt {
+-            Ok(Ok(answer)) => return Ok(answer),
+-            Ok(Err(e)) if tokio::time::Instant::now() < deadline => {
+-                if !said {
+-                    eprintln!("waiting for the receiver to open its port ({e})");
+-                    said = true;
+-                }
+-                tokio::time::sleep(Duration::from_millis(500)).await;
++        for port in AIRDROP_PORTS {
++            let addr = SocketAddrV6::new(ip, port, 0, scope_id);
++            let rem = deadline
++                .saturating_duration_since(tokio::time::Instant::now())
++                .min(Duration::from_secs(3));
++            if rem.is_zero() {
++                break;
+             }
+-            Ok(Err(e)) => return Err(e),
+-            Err(_) => {
+-                return Err(io::Error::new(
++            match tokio::time::timeout(rem, sender.discover(addr)).await {
++                Ok(Ok(Some(r))) => return Ok(Some((addr, r))),
++                Ok(Ok(None)) => return Ok(None),
++                Ok(Err(e)) => last_err = Some(e),
++                Err(_) => {}
++            }
++        }
++        if tokio::time::Instant::now() >= deadline {
++            return Err(last_err.unwrap_or_else(|| {
++                io::Error::new(
+                     io::ErrorKind::TimedOut,
+                     format!("the receiver didn't open its port within {limit:?}"),
+-                ));
++                )
++            }));
++        }
++        if !said {
++            if let Some(e) = &last_err {
++                eprintln!("waiting for the receiver to open its port ({e})");
+             }
++            said = true;
+         }
++        tokio::time::sleep(Duration::from_millis(400)).await;
+     }
+ }
+ 
+@@ -537,26 +596,29 @@ async fn discover_peers(
+             if tried.insert(mac) {
+                 eprintln!("trying AWDL peer {mac}");
+             }
+-            let addr = SocketAddrV6::new(mac.link_local(), AIRDROP_PORT, 0, iface.index);
+-            // A peer that refuses fails at once; one that's silent mustn't
+-            // hold up the others for long.
+-            let wait = deadline
+-                .saturating_duration_since(tokio::time::Instant::now())
+-                .min(Duration::from_secs(3));
+-            let Ok(Ok(Some(receiver))) = tokio::time::timeout(wait, sender.discover(addr)).await
+-            else {
+-                continue;
+-            };
+-            answered.insert(mac);
+-            let listed = Listed {
+-                instance: mac.to_string(),
+-                name: receiver.computer_name,
+-                addr,
+-                // UP-1b: no TXT to say, and Apple receivers take DVZip.
+-                flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
+-            };
+-            if on_listed(listed) {
+-                return;
++            for port in AIRDROP_PORTS {
++                let addr = SocketAddrV6::new(mac.link_local(), port, 0, iface.index);
++                // A peer that refuses fails at once; one that's silent mustn't
++                // hold up the others for long.
++                let wait = deadline
++                    .saturating_duration_since(tokio::time::Instant::now())
++                    .min(Duration::from_secs(3));
++                let Ok(Ok(Some(receiver))) = tokio::time::timeout(wait, sender.discover(addr)).await
++                else {
++                    continue;
++                };
++                answered.insert(mac);
++                let listed = Listed {
++                    instance: mac.to_string(),
++                    name: receiver.computer_name,
++                    addr,
++                    // UP-1b: no TXT to say, and Apple receivers take DVZip.
++                    flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
++                };
++                if on_listed(listed) {
++                    return;
++                }
++                break;
+             }
+         }
+         tokio::time::sleep(Duration::from_millis(500)).await;
 diff --git a/crates/owly-cli/src/main.rs b/crates/owly-cli/src/main.rs
 index d2bcdd3..3a5b2d9 100644
 --- a/crates/owly-cli/src/main.rs
@@ -144,15 +313,16 @@ index d2bcdd3..3a5b2d9 100644
      match result {
 diff --git a/crates/owly-cli/src/standalone.rs b/crates/owly-cli/src/standalone.rs
 new file mode 100644
-index 0000000..e0f488a
+index 0000000..424c54e
 --- /dev/null
 +++ b/crates/owly-cli/src/standalone.rs
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,210 @@
 +//! Direct userspace AWDL runner on a pre-existing monitor interface (e.g.
 +//! `awdlmon0` on Android / WCN7851) without D-Bus, Polkit or nl80211.
 +
 +use std::io;
 +use std::path::PathBuf;
++use std::process::Command;
 +use std::process::ExitCode;
 +use std::time::Duration;
 +
@@ -178,13 +348,13 @@ index 0000000..e0f488a
 +    /// Host name advertised in the AWDL ARPA TLV.
 +    #[arg(long)]
 +    pub name: Option<String>,
-+    /// Presence mode: `fixed` (dedicated channel, all 16 slots) or `share` (social slots only).
-+    #[arg(long, default_value = "fixed")]
++    /// Presence mode: `share` (follow peer's slots on our channel) or `fixed` (all 16 slots).
++    #[arg(long, default_value = "share")]
 +    pub presence: String,
 +    /// Minimum peer RSSI in dBm (omit to accept peers at any RSSI).
 +    #[arg(long, allow_hyphen_values = true)]
 +    pub rssi_min: Option<i8>,
-+    /// Require 802.11 ACK on unicast QoS Data (default true for WCN7851 bridge).
++    /// Send unicast without 802.11 ACK (default false for WCN7851 bridge).
 +    #[arg(long, default_value_t = false)]
 +    pub no_ack: bool,
 +    /// Optional file updated atomically with one valid peer MAC per line (`--peers-file`).
@@ -219,10 +389,41 @@ index 0000000..e0f488a
 +    let tmp = path.with_extension("tmp");
 +    let mut body = String::new();
 +    for p in peers {
-+        body.push_str(&format!("{}\n", p.addr));
++        body.push_str(&format!("{}\n", p.mac));
 +    }
 +    if std::fs::write(&tmp, body).is_ok() {
 +        let _ = std::fs::rename(&tmp, path);
++    }
++}
++
++/// On Android, netd installs a catch-all unreachable IPv6 rule around prio
++/// 32000 before `main` (32766). Install a dedicated routing table (250) and
++/// high-priority policy rules for `tap` so link-local (`fe80::/64`) and mDNS
++/// multicast (`ff02::/16`) over `awdl0` work out-of-the-box for any process.
++fn setup_android_ipv6_routes(tap: &str) {
++    let cmds: &[&[&str]] = &[
++        &["-6", "route", "replace", "fe80::/64", "dev", tap, "table", "250"],
++        &["-6", "route", "replace", "ff02::/16", "dev", tap, "table", "250"],
++        &["-6", "route", "replace", "fe80::/64", "dev", tap],
++        &["-6", "route", "replace", "ff02::/16", "dev", tap],
++        &["-6", "rule", "del", "prio", "100", "lookup", "250"],
++        &["-6", "rule", "del", "prio", "101", "lookup", "250"],
++        &["-6", "rule", "add", "prio", "100", "oif", tap, "lookup", "250"],
++        &["-6", "rule", "add", "prio", "101", "iif", tap, "lookup", "250"],
++    ];
++    for args in cmds {
++        let _ = Command::new("ip").args(*args).output();
++    }
++}
++
++fn cleanup_android_ipv6_routes(tap: &str) {
++    let cmds: &[&[&str]] = &[
++        &["-6", "rule", "del", "prio", "100", "oif", tap, "lookup", "250"],
++        &["-6", "rule", "del", "prio", "101", "iif", tap, "lookup", "250"],
++        &["-6", "route", "flush", "table", "250"],
++    ];
++    for args in cmds {
++        let _ = Command::new("ip").args(*args).output();
 +    }
 +}
 +
@@ -249,12 +450,14 @@ index 0000000..e0f488a
 +    let mut cfg = Config::new(mac, &name, RadioConstraints { channel, presence });
 +    cfg.no_ack = args.no_ack;
 +    cfg.rssi_threshold = args.rssi_min;
++    cfg.accept_psf_peers = true;
 +
 +    let (peers_tx, mut peers_rx) = watch::channel::<Vec<PeerInfo>>(Vec::new());
 +    write_peers_file(&args.peers_file, &[]);
 +
 +    let node = Native::start(&args.monitor, &args.tap, cfg, peers_tx)
 +        .map_err(|e| format!("failed to start native AWDL on {}/{}: {e}", args.monitor, args.tap))?;
++    setup_android_ipv6_routes(&args.tap);
 +    let mut failed = node.failed();
 +
 +    eprintln!(
@@ -298,8 +501,8 @@ index 0000000..e0f488a
 +                        .map(|p| {
 +                            format!(
 +                                "{} ({}%{}, name={:?}, rssi={:?})",
-+                                p.addr,
-+                                p.addr.link_local(),
++                                p.mac,
++                                p.mac.link_local(),
 +                                args.tap,
 +                                p.name,
 +                                p.rssi
@@ -320,6 +523,7 @@ index 0000000..e0f488a
 +
 +    eprintln!("stopping {}...", args.tap);
 +    let _ = std::fs::remove_file(&args.peers_file);
++    cleanup_android_ipv6_routes(&args.tap);
 +    node.stop();
 +    Ok(code)
 +}
