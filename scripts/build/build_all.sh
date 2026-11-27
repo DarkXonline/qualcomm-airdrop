@@ -61,6 +61,15 @@ export LD="$CLANG_DIR/bin/ld.lld"
 
 KBUILD_OUT="$WORK_DIR/kbuild-out"
 cp "$REPO_ROOT/stock-artifacts/razr_kernel.config" "$KBUILD_OUT/.config"
+# Merge Motorola's sun_perf + moto-sun + moto-sun-leap mixed-build vendor fragments
+# (CRITICAL: sets CONFIG_CFG80211=m, CONFIG_NL80211_TESTMODE=y, CONFIG_QCOM_VA_MINIDUMP=m,
+# CONFIG_QCOM_RPROC_COMMON=m, etc. Without CONFIG_NL80211_TESTMODE=y, struct cfg80211_ops
+# shrinks from 1032 to 1016 bytes and shifts all ops pointers by 16 bytes at runtime!)
+cat \
+  "$REPO_ROOT/stock-artifacts/sun_perf.config" \
+  "$REPO_ROOT/stock-artifacts/moto-sun.config" \
+  "$REPO_ROOT/stock-artifacts/moto-sun-leap.config" \
+  >> "$KBUILD_OUT/.config"
 sed -i 's|^CONFIG_LOCALVERSION_AUTO=y|# CONFIG_LOCALVERSION_AUTO is not set|' "$KBUILD_OUT/.config"
 sed -i 's|^CONFIG_MODULE_SIG_ALL=y|# CONFIG_MODULE_SIG_ALL is not set|' "$KBUILD_OUT/.config"
 sed -i 's|^CONFIG_UNUSED_KSYMS_WHITELIST=.*|CONFIG_UNUSED_KSYMS_WHITELIST=""|' "$KBUILD_OUT/.config"
@@ -73,8 +82,8 @@ make -C "$WORK_DIR/src/kernel-msm" O="$KBUILD_OUT" \
   HOSTLDFLAGS="-L$BT_DIR/lib64 -Wl,-rpath,$BT_DIR/lib64" \
   olddefconfig
 
-# prepare + scripts builds modpost/genksyms/asm-offsets; ignore resolve_btfids (unused for external .ko without vmlinux)
-make -C "$WORK_DIR/src/kernel-msm" O="$KBUILD_OUT" -j"$JOBS" \
+# prepare + scripts builds modpost/genksyms/asm-offsets; pass -k so missing host zlib.h in resolve_btfids does not abort make before modpost/asm-offsets finish
+make -k -C "$WORK_DIR/src/kernel-msm" O="$KBUILD_OUT" -j"$JOBS" \
   ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION="" \
   HOSTCC="$CC" HOSTCFLAGS="-I$BT_DIR/include" \
   HOSTLDFLAGS="-L$BT_DIR/lib64 -Wl,-rpath,$BT_DIR/lib64" \
@@ -139,11 +148,10 @@ fi
 # 5. Gate 2 AWDL
 if [[ "${BUILD_AWDL:-1}" == "1" ]]; then
   AWDL_SRC="$WORK_DIR/src/moto-wlan-awdl"
-  if [[ ! -d "$AWDL_SRC" ]]; then
-    cp -a "$WORK_DIR/src/moto-wlan" "$AWDL_SRC"
-    git -C "$AWDL_SRC/qcacld-3.0" apply "$REPO_ROOT/patches/0001-qcacld-3.0-sm8750-concurrent-awdl.patch"
-    git -C "$AWDL_SRC/qca-wifi-host-cmn" apply "$REPO_ROOT/patches/0002-qca-wifi-host-cmn-peach-awdl-mon-coexist.patch"
-  fi
+  rm -rf "$AWDL_SRC"
+  cp -a "$WORK_DIR/src/moto-wlan" "$AWDL_SRC"
+  git -C "$AWDL_SRC/qcacld-3.0" apply "$REPO_ROOT/patches/0001-qcacld-3.0-sm8750-concurrent-awdl.patch"
+  git -C "$AWDL_SRC/qca-wifi-host-cmn" apply "$REPO_ROOT/patches/0002-qca-wifi-host-cmn-peach-awdl-mon-coexist.patch"
   build_variant awdl "$AWDL_SRC" \
     "$OUT_DIR/qca_cld3_peach_v2-awdl.ko" \
     "$OUT_DIR/awdl_abi_report.json"

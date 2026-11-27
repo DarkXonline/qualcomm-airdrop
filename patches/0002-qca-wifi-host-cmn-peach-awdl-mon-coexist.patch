@@ -1,3 +1,22 @@
+diff --git a/dp/wifi3.0/monitor/1.0/dp_rx_mon_dest_1.0.c b/dp/wifi3.0/monitor/1.0/dp_rx_mon_dest_1.0.c
+index 1e0f251..63e40d7 100644
+--- a/dp/wifi3.0/monitor/1.0/dp_rx_mon_dest_1.0.c
++++ b/dp/wifi3.0/monitor/1.0/dp_rx_mon_dest_1.0.c
+@@ -1869,6 +1869,14 @@ dp_rx_mon_restitch_mpdu_from_msdus(struct dp_soc *soc,
+ 	 * on the decap type and the corresponding number of raw bytes to copy
+ 	 * status header
+ 	 */
++#ifdef NO_RX_PKT_HDR_TLV
++	/* On Peach (NO_RX_PKT_HDR_TLV), non-raw Ethernet-decapped MSDUs have
++	 * no 802.11 header TLV in the descriptor; skip silently without
++	 * spamming hal_rx_desc_get_80211_hdr_be errors in softirq.
++	 */
++	DP_STATS_INC(dp_pdev, dropped.mon_rx_drop, 1);
++	goto mpdu_stitch_fail;
++#endif
+ 	rx_desc = qdf_nbuf_data(head_msdu);
+ 
+ 	hdr_desc = hal_rx_desc_get_80211_hdr(soc->hal_soc, rx_desc);
 diff --git a/dp/wifi3.0/monitor/dp_mon_filter.c b/dp/wifi3.0/monitor/dp_mon_filter.c
 index 370a4a9..06c4f1c 100644
 --- a/dp/wifi3.0/monitor/dp_mon_filter.c

@@ -8,20 +8,36 @@
     "zero_unknown_symbols": true,
     "zero_symvers_crc_mismatches": true,
     "zero_stock_crc_mismatches": true,
-    "zero_cfi_external_symbols": true
+    "zero_cfi_external_symbols": true,
+    "cfg80211_ops_size_1032": true,
+    "wlan_drv_ops_sizes_144_704": true,
+    "pld_pcie_ops_size_168": true,
+    "zero_missing_stock_symbols": true
   },
   "built": {
     "file": "work/out/qca_cld3_peach_v2-awdl.ko",
-    "file_size": 20447832,
-    "sha256": "f9c2af883e9385946fcc2749b0b5daf62bbd31553d3d4479a9268db612f173e1",
+    "file_size": 20487416,
+    "sha256": "574ef0b0865218e8e7953b0c1fea4c46a80b7c36495b2fc05574cf7778c2ca33",
     "comment": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
     "vermagic": "6.6.46-android15-8-maybe-dirty-4k SMP preempt mod_unload modversions aarch64",
     "name": "qca_cld3_peach_v2",
     "depends": "",
     "this_module_size": 1536,
     "this_module_name_offset": 24,
-    "versions_count": 582,
-    "undefined_count": 581,
+    "symbol_sizes": {
+      "wlan_hdd_cfg80211_ops": [
+        1032
+      ],
+      "wlan_drv_ops": [
+        144,
+        704
+      ],
+      "pld_pcie_ops": [
+        168
+      ]
+    },
+    "versions_count": 588,
+    "undefined_count": 587,
     "cfi_undefined": [],
     "signature_trailer_present": false
   },
@@ -38,12 +54,5 @@
     "dev_close",
     "kstrtobool"
   ],
-  "missing_symbols_vs_stock": [
-    "cnss_wlan_hw_enable",
-    "qcom_register_ssr_notifier",
-    "qcom_unregister_ssr_notifier",
-    "qcom_va_md_add_region",
-    "qcom_va_md_register",
-    "qcom_va_md_unregister"
-  ]
+  "missing_symbols_vs_stock": []
 }

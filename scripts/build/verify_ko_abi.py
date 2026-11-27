@@ -74,17 +74,25 @@ def parse_ko(path: Path) -> dict:
 
     undefined = []
     cfi_undef = []
+    symbol_sizes = {}
     if ".symtab" in named:
         sec = named[".symtab"]
         raw = payload(sec)
         strtab = payload(sections[sec[6]])
         for off in range(0, len(raw), 24):
-            st_name, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", raw, off)
+            st_name, st_info, _, st_shndx, _, st_size = struct.unpack_from("<IBBHQQ", raw, off)
             name = cstring(strtab, st_name)
             if name and st_shndx == 0 and (st_info >> 4) in (1, 2):
                 undefined.append(name)
                 if name.startswith("__cfi_"):
                     cfi_undef.append(name)
+            if name and st_shndx != 0 and (st_info & 0xF) == 1:  # STT_OBJECT
+                base_name = name.split(".", 1)[0]
+                if base_name in ("wlan_hdd_cfg80211_ops", "wlan_drv_ops", "pld_pcie_ops"):
+                    symbol_sizes.setdefault(base_name, []).append(st_size)
+
+    for k in symbol_sizes:
+        symbol_sizes[k] = sorted(symbol_sizes[k])
 
     return {
         "file": str(path),
@@ -96,6 +104,7 @@ def parse_ko(path: Path) -> dict:
         "depends": modinfo.get("depends", [""])[0],
         "this_module_size": this_mod_size,
         "this_module_name_offset": this_mod_name_offset,
+        "symbol_sizes": symbol_sizes,
         "versions_count": len(versions),
         "versions": versions,
         "undefined_count": len(set(undefined)),
@@ -145,6 +154,8 @@ def main() -> int:
     extra_vs_stock = sorted(set(built["versions"]) - set(stock_versions))
     missing_vs_stock = sorted(set(stock_versions) - set(built["versions"]))
 
+    # Expected wlan_drv_ops sizes: global struct pld_driver_ops (144) + static struct net_device_ops (704),
+    # plus optional static wlan_mon_drv_ops / AWDL ops if identically named (only wlan_drv_ops has two).
     checks = {
         "vermagic_match": built["vermagic"] == stock_vermagic,
         "name_match": built["name"] == "qca_cld3_peach_v2",
@@ -154,6 +165,10 @@ def main() -> int:
         "zero_symvers_crc_mismatches": len(crc_mismatches) == 0,
         "zero_stock_crc_mismatches": len(stock_crc_mismatches) == 0,
         "zero_cfi_external_symbols": len(built["cfi_undefined"]) == 0,
+        "cfg80211_ops_size_1032": built["symbol_sizes"].get("wlan_hdd_cfg80211_ops") == [1032],
+        "wlan_drv_ops_sizes_144_704": built["symbol_sizes"].get("wlan_drv_ops") == [144, 704],
+        "pld_pcie_ops_size_168": built["symbol_sizes"].get("pld_pcie_ops") == [168],
+        "zero_missing_stock_symbols": len(missing_vs_stock) == 0,
     }
     passed = all(checks.values())
 

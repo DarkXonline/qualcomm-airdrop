@@ -3,8 +3,8 @@
 # NEVER modifies /vendor/lib/modules or /boot — loads strictly from /data/local/tmp/.
 set -eu
 
-KO_PATH="${KO_PATH:-/data/local/tmp/qca_cld3_peach_v2-awdl.ko}"
-AWDL_FREQ="${AWDL_FREQ:-5745}"
+KO_PATH="${KO_PATH:-/data/local/tmp/awdl/qca_cld3_peach_v2-awdl.ko}"
+AWDL_FREQ="${AWDL_FREQ:-2437}"
 AWDL_MAC="${AWDL_MAC:-02:17:f2:60:00:02}"
 PARAMS="/sys/module/qca_cld3_peach_v2/parameters"
 
@@ -31,7 +31,6 @@ case "${1:-up}" in
     cat "$PARAMS/awdl_status"
     ;;
   down)
-    ip link set awdlmon0 down 2>/dev/null || true
     echo 0 > "$PARAMS/awdl_enable"
     cat "$PARAMS/awdl_status"
     ;;
