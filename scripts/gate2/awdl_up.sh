@@ -28,6 +28,10 @@ case "${1:-up}" in
     echo 1 > "$PARAMS/awdl_enable"
     ip link set awdlmon0 mtu 8192 2>/dev/null || true
     ip link set awdlmon0 up
+    for q in /sys/class/net/awdlmon0/queues/tx-*/xps_cpus; do
+      [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
+    done
+    [ -w /sys/class/net/awdlmon0/queues/tx-0/xps_cpus ] && echo ff > /sys/class/net/awdlmon0/queues/tx-0/xps_cpus 2>/dev/null || true
     cat "$PARAMS/awdl_status"
     ;;
   down)
