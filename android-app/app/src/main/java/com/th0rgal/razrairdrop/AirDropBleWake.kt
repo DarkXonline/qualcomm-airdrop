@@ -57,6 +57,14 @@ object AirDropBleWake {
         syncLocked(context.applicationContext)
     }
 
+    internal fun startInternal(context: Context, lowPower: Boolean = false): Boolean = synchronized(lock) {
+        startLocked(context.applicationContext, lowPower)
+    }
+
+    internal fun stopInternal() = synchronized(lock) {
+        stopLocked()
+    }
+
     fun start(context: Context, lowPower: Boolean = false): Boolean = synchronized(lock) {
         startLocked(context.applicationContext, lowPower)
     }
@@ -68,10 +76,16 @@ object AirDropBleWake {
     }
 
     private fun syncLocked(appContext: Context): Boolean = when {
-        shareActive -> startLocked(appContext, lowPower = false)
-        discoverableActive -> startLocked(appContext, lowPower = true)
+        shareActive -> {
+            AirDropWakeService.sync(appContext, active = true, lowPower = false)
+            startLocked(appContext, lowPower = false)
+        }
+        discoverableActive -> {
+            AirDropWakeService.sync(appContext, active = true, lowPower = true)
+            true
+        }
         else -> {
-            stopLocked()
+            AirDropWakeService.sync(appContext, active = false, lowPower = true)
             false
         }
     }
