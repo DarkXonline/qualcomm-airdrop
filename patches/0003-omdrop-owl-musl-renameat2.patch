@@ -2,7 +2,7 @@ diff --git a/crates/owly-airdrop/src/driver/staging.rs b/crates/owly-airdrop/src
 index 6f406d1..1fbf8fb 100644
 --- a/crates/owly-airdrop/src/driver/staging.rs
 +++ b/crates/owly-airdrop/src/driver/staging.rs
-@@ -130,12 +130,40 @@ fn move_unique(from: &Path, dest: &Path, name: &str) -> io::Result<PathBuf> {
+@@ -130,12 +130,51 @@ fn move_unique(from: &Path, dest: &Path, name: &str) -> io::Result<PathBuf> {
      Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free name"))
  }
  
@@ -37,7 +37,18 @@ index 6f406d1..1fbf8fb 100644
 +    if rc == 0 {
 +        Ok(())
 +    } else {
-+        Err(io::Error::last_os_error())
++        let err = io::Error::last_os_error();
++        match err.raw_os_error() {
++            Some(nix::libc::EINVAL | nix::libc::ENOSYS | nix::libc::EOPNOTSUPP) => {
++                // Android MediaProvider FUSE (/sdcard) rejects FUSE_RENAME2 with EINVAL.
++                if std::fs::symlink_metadata(to).is_ok() {
++                    Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination exists"))
++                } else {
++                    std::fs::rename(from, to)
++                }
++            }
++            _ => Err(err),
++        }
 +    }
 +}
 +
