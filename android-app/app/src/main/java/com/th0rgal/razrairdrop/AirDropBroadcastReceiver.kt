@@ -29,6 +29,20 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ACTION_STATE_CHANGED -> {
+                val cached = AirDropController.readCachedState()
+                if (cached != null) {
+                    AirDropBleWake.setDiscoverableActive(context.applicationContext, cached.discoverable)
+                } else {
+                    val pending = goAsync()
+                    CoroutineScope(Dispatchers.IO).launch {
+                        try {
+                            val state = AirDropController.getStatus()
+                            AirDropBleWake.setDiscoverableActive(context.applicationContext, state.discoverable)
+                        } finally {
+                            pending.finish()
+                        }
+                    }
+                }
                 AirDropController.requestTileSync(context)
             }
             ACTION_INCOMING_REQUEST -> {

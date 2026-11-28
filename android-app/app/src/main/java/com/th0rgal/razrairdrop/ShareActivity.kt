@@ -29,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,7 +62,10 @@ class ShareActivity : ComponentActivity() {
         }
 
         val payload = extractPayload(intent)
-        AirDropBleWake.start(this)
+        AirDropBleWake.setShareActive(this, true)
+        AirDropController.readCachedState()?.let { state ->
+            AirDropBleWake.setDiscoverableActive(this, state.discoverable)
+        }
 
         setContent {
             val useDark = isSystemInDarkTheme()
@@ -92,7 +96,10 @@ class ShareActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        AirDropBleWake.stop()
+        AirDropController.readCachedState()?.let { state ->
+            AirDropBleWake.setDiscoverableActive(this, state.discoverable)
+        }
+        AirDropBleWake.setShareActive(this, false)
         val dirToClean = stagingDir
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { dirToClean?.deleteRecursively() }
@@ -211,6 +218,7 @@ private fun ShareSheetScreen(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalOrbPalette.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var peers by remember { mutableStateOf<List<AirDropPeer>>(emptyList()) }
@@ -224,6 +232,7 @@ private fun ShareSheetScreen(
             scanning = true
             statusMessage = "Scanning for nearby AirDrop devices…"
             val state = AirDropController.ensureRadio()
+            AirDropBleWake.setDiscoverableActive(context, state.discoverable)
             if (!state.moduleInstalled || !state.rootAvailable) {
                 statusMessage = state.lastError.ifBlank { "AirDrop backend unavailable" }
                 scanning = false

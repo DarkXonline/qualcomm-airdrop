@@ -42,6 +42,7 @@ class AirDropTileService : TileService() {
     }
 
     private fun applyState(state: AirDropState) {
+        AirDropBleWake.setDiscoverableActive(applicationContext, state.discoverable)
         val tile = qsTile ?: return
         tile.label = getString(R.string.tile_label)
         if (!state.moduleInstalled) {

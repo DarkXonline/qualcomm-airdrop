@@ -48,9 +48,15 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
-    private val notifPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { /* user choice respected */ }
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (results[Manifest.permission.BLUETOOTH_ADVERTISE] == true) {
+            AirDropController.readCachedState()?.let { state ->
+                AirDropBleWake.setDiscoverableActive(applicationContext, state.discoverable)
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,11 +66,22 @@ class MainActivity : ComponentActivity() {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        val missingPermissions = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.BLUETOOTH_ADVERTISE)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            }
+        }
+        if (missingPermissions.isNotEmpty()) {
+            permissionLauncher.launch(missingPermissions.toTypedArray())
         }
 
         setContent {
@@ -121,7 +138,8 @@ private fun AirDropSettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var state by remember { mutableStateOf(AirDropController.readCachedState() ?: AirDropState()) }
+    val initialCached = remember { AirDropController.readCachedState() }
+    var state by remember { mutableStateOf(initialCached ?: AirDropState()) }
     var busy by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var scannedPeers by remember { mutableStateOf<List<AirDropPeer>>(emptyList()) }
@@ -147,17 +165,24 @@ private fun AirDropSettingsScreen(
         }
     }
 
+    fun applyState(s: AirDropState, syncInputs: Boolean = true) {
+        state = s
+        if (syncInputs) {
+            syncInputsFrom(s)
+        }
+        AirDropBleWake.setDiscoverableActive(context, s.discoverable)
+    }
+
     // Initial live fetch + gentle periodic refresh while screen is visible
     LaunchedEffect(Unit) {
+        initialCached?.let { AirDropBleWake.setDiscoverableActive(context, it.discoverable) }
         val initial = AirDropController.getStatus()
-        state = initial
-        syncInputsFrom(initial)
+        applyState(initial)
         while (true) {
             delay(3500)
             if (!busy && !scanning) {
                 val fresh = AirDropController.readCachedState() ?: AirDropController.getStatus()
-                state = fresh
-                syncInputsFrom(fresh)
+                applyState(fresh)
             }
         }
     }
@@ -238,8 +263,7 @@ private fun AirDropSettingsScreen(
                         onClick = {
                             scope.launch {
                                 busy = true
-                                state = AirDropController.getStatus()
-                                syncInputsFrom(state)
+                                applyState(AirDropController.getStatus())
                                 busy = false
                             }
                         },
@@ -338,8 +362,7 @@ private fun AirDropSettingsScreen(
                             scope.launch {
                                 busy = true
                                 feedback = null
-                                state = AirDropController.toggle(context)
-                                syncInputsFrom(state)
+                                applyState(AirDropController.toggle(context))
                                 busy = false
                             }
                         },
@@ -397,7 +420,7 @@ private fun AirDropSettingsScreen(
                                     scope.launch {
                                         busy = true
                                         AirDropController.declineIncoming(context)
-                                        state = AirDropController.getStatus()
+                                        applyState(AirDropController.getStatus(), syncInputs = false)
                                         busy = false
                                     }
                                 },
@@ -413,7 +436,7 @@ private fun AirDropSettingsScreen(
                                     scope.launch {
                                         busy = true
                                         AirDropController.acceptIncoming(context)
-                                        state = AirDropController.getStatus()
+                                        applyState(AirDropController.getStatus(), syncInputs = false)
                                         busy = false
                                     }
                                 },
@@ -455,8 +478,7 @@ private fun AirDropSettingsScreen(
                                         scope.launch {
                                             busy = true
                                             feedback = null
-                                            state = AirDropController.setMode(mode, context)
-                                            syncInputsFrom(state)
+                                            applyState(AirDropController.setMode(mode, context))
                                             busy = false
                                         }
                                     }
@@ -491,7 +513,7 @@ private fun AirDropSettingsScreen(
                                 val (found, err) = AirDropController.browse(5)
                                 scannedPeers = found
                                 if (err != null) feedback = err
-                                state = AirDropController.getStatus()
+                                applyState(AirDropController.getStatus(), syncInputs = false)
                                 scanning = false
                             }
                         },
@@ -692,12 +714,15 @@ private fun AirDropSettingsScreen(
                                 onClick = {
                                     scope.launch {
                                         busy = true
-                                        state = AirDropController.setConfig(
-                                            deviceName = nameInput,
-                                            downloadDir = dirInput,
-                                            channel = channelInput,
-                                            autoStart = autoStartInput,
-                                            context = context,
+                                        applyState(
+                                            AirDropController.setConfig(
+                                                deviceName = nameInput,
+                                                downloadDir = dirInput,
+                                                channel = channelInput,
+                                                autoStart = autoStartInput,
+                                                context = context,
+                                            ),
+                                            syncInputs = false,
                                         )
                                         configDirty = false
                                         feedback = "Configuration saved"
@@ -740,7 +765,7 @@ private fun AirDropSettingsScreen(
                         scope.launch {
                             busy = true
                             feedback = "Reloading AWDL driver in RAM…"
-                            state = AirDropController.loadDriver(force = true)
+                            applyState(AirDropController.loadDriver(force = true), syncInputs = false)
                             feedback = if (state.driverLoaded) "AWDL driver reloaded in RAM" else state.lastError
                             busy = false
                         }
