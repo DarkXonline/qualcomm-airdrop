@@ -1,6 +1,7 @@
 package com.th0rgal.razrairdrop
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -8,6 +9,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -18,6 +22,7 @@ import kotlinx.coroutines.launch
 class AirDropBroadcastReceiver : BroadcastReceiver() {
 
     companion object {
+        private const val TAG = "AirDropReceiver"
         const val ACTION_STATE_CHANGED = "com.th0rgal.razrairdrop.ACTION_STATE_CHANGED"
         const val ACTION_INCOMING_REQUEST = "com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST"
         const val ACTION_ACCEPT_REQUEST = "com.th0rgal.razrairdrop.ACTION_ACCEPT_REQUEST"
@@ -27,48 +32,60 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        val appCtx = context.applicationContext
         when (intent.action) {
             ACTION_STATE_CHANGED -> {
                 val cached = AirDropController.readCachedState()
                 if (cached != null) {
-                    AirDropBleWake.setDiscoverableActive(context.applicationContext, cached.discoverable)
+                    AirDropBleWake.setDiscoverableActive(appCtx, cached.discoverable)
+                    if (cached.pendingRequest.isBlank()) {
+                        NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
+                    }
                 } else {
                     val pending = goAsync()
                     CoroutineScope(Dispatchers.IO).launch {
                         try {
                             val state = AirDropController.getStatus()
-                            AirDropBleWake.setDiscoverableActive(context.applicationContext, state.discoverable)
+                            AirDropBleWake.setDiscoverableActive(appCtx, state.discoverable)
+                            if (state.pendingRequest.isBlank()) {
+                                NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
+                            }
                         } finally {
                             pending.finish()
                         }
                     }
                 }
-                AirDropController.requestTileSync(context)
+                AirDropController.requestTileSync(appCtx)
             }
             ACTION_INCOMING_REQUEST -> {
                 val summary = intent.getStringExtra("summary")
                     ?.takeIf { it.isNotBlank() }
                     ?: "Incoming AirDrop transfer"
-                showIncomingNotification(context, summary)
-                AirDropController.requestTileSync(context)
+                Log.i(TAG, "Incoming AirDrop request: $summary")
+                showIncomingNotification(appCtx, summary)
+                AirDropController.requestTileSync(appCtx)
             }
             ACTION_ACCEPT_REQUEST -> {
+                Log.i(TAG, "User tapped Accept on incoming AirDrop notification")
                 val pending = goAsync()
-                NotificationManagerCompat.from(context).cancel(NOTIF_ID)
+                NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        AirDropController.acceptIncoming(context)
+                        val ok = AirDropController.acceptIncoming(appCtx)
+                        Log.i(TAG, "acceptIncoming result=$ok")
                     } finally {
                         pending.finish()
                     }
                 }
             }
             ACTION_DECLINE_REQUEST -> {
+                Log.i(TAG, "User tapped Decline on incoming AirDrop notification")
                 val pending = goAsync()
-                NotificationManagerCompat.from(context).cancel(NOTIF_ID)
+                NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        AirDropController.declineIncoming(context)
+                        val ok = AirDropController.declineIncoming(appCtx)
+                        Log.i(TAG, "declineIncoming result=$ok")
                     } finally {
                         pending.finish()
                     }
@@ -79,25 +96,36 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
 
     private fun showIncomingNotification(context: Context, summary: String) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
         val channel = NotificationChannel(
             CHANNEL_ID,
             "Incoming AirDrop Transfers",
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
             description = "Prompts to accept or decline incoming AirDrop transfers in Ask mode"
+            enableVibration(true)
+            setSound(soundUri, audioAttrs)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
         nm.createNotificationChannel(channel)
 
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
         ) {
+            Log.w(TAG, "POST_NOTIFICATIONS permission not granted; cannot show incoming request popup")
             return
         }
 
         val openIntent = PendingIntent.getActivity(
             context,
             0,
-            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            Intent(context, MainActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            ),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val acceptIntent = PendingIntent.getBroadcast(
@@ -119,7 +147,10 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
             .setContentText(summary)
             .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(false)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
             .addAction(0, "Accept", acceptIntent)
