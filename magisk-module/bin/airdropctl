@@ -41,17 +41,21 @@ AWDL_FREQ="2437"
 AWDL_MAC="02:17:f2:60:00:02"
 AUTO_START="0"
 
-load_config() {
-  if [ -f "$CFG_FILE" ]; then
-    # shellcheck disable=SC1090
-    . "$CFG_FILE"
-  fi
+normalize_channel() {
   case "$AWDL_CHANNEL" in
     6)   AWDL_FREQ="2437" ;;
     44)  AWDL_FREQ="5220" ;;
     149) AWDL_FREQ="5745" ;;
     *)   AWDL_CHANNEL="6"; AWDL_FREQ="2437" ;;
   esac
+}
+
+load_config() {
+  if [ -f "$CFG_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$CFG_FILE"
+  fi
+  normalize_channel
 }
 
 shell_quote() {
@@ -120,6 +124,21 @@ is_awdl_enabled() {
   [ -r "$PARAMS/awdl_status" ] && grep -q 'enabled=1' "$PARAMS/awdl_status" 2>/dev/null
 }
 
+is_softap_active() {
+  if [ -d /sys/class/net/wlan2 ]; then
+    if ip link show dev wlan2 2>/dev/null | grep -qE '[<,]UP[,>]'; then
+      return 0
+    fi
+    if [ -r /sys/class/net/wlan2/operstate ] && [ "$(cat /sys/class/net/wlan2/operstate 2>/dev/null)" = "up" ]; then
+      return 0
+    fi
+  fi
+  if pidof hostapd >/dev/null 2>&1 || pgrep -x hostapd >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
 notify_app_state() {
   am broadcast -a com.th0rgal.razrairdrop.ACTION_STATE_CHANGED -p com.th0rgal.razrairdrop >/dev/null 2>&1 || true
 }
@@ -151,6 +170,13 @@ cmd_load() {
 }
 
 radio_up() {
+  normalize_channel
+
+  if ! is_awdl_enabled && is_softap_active; then
+    set_error "Wi-Fi Hotspot is active — turn off Hotspot to use AirDrop"
+    return 1
+  fi
+
   if ! is_driver_loaded; then
     cmd_load || return 1
   fi
@@ -158,6 +184,9 @@ radio_up() {
   if ! is_awdl_enabled; then
     echo "$AWDL_FREQ" > "$PARAMS/awdl_freq" || { set_error "Failed writing awdl_freq"; return 1; }
     echo "$AWDL_MAC" > "$PARAMS/awdl_mac" || { set_error "Failed writing awdl_mac"; return 1; }
+    # Best-effort driver TX tuning before enabling AWDL
+    [ -w "$PARAMS/awdl_amsdu" ] && echo 1 > "$PARAMS/awdl_amsdu" 2>/dev/null || true
+    [ -w "$PARAMS/awdl_tx_capacity" ] && echo 256 > "$PARAMS/awdl_tx_capacity" 2>/dev/null || true
     echo 1 > "$PARAMS/awdl_enable" || { set_error "Failed writing awdl_enable=1 (check SELinux)"; return 1; }
   fi
 
@@ -340,12 +369,7 @@ cmd_set_config() {
     esac
   done
 
-  case "$AWDL_CHANNEL" in
-    6)   AWDL_FREQ="2437" ;;
-    44)  AWDL_FREQ="5220" ;;
-    149) AWDL_FREQ="5745" ;;
-    *)   AWDL_CHANNEL="6"; AWDL_FREQ="2437" ;;
-  esac
+  normalize_channel
   save_config
 
   if [ "$was_active" = "1" ] && [ "$active_mode" != "off" ]; then
@@ -382,7 +406,12 @@ cmd_browse() {
   ephemeral=0
   if ! read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
     ephemeral=1
-    radio_up || return 1
+    radio_up || {
+      err_msg="$(cat "$LAST_ERR_FILE" 2>/dev/null)"
+      [ -z "$err_msg" ] && err_msg="Failed to bring up AWDL radio"
+      echo "$err_msg" >&2
+      return 1
+    }
     sleep 1
   fi
 
@@ -435,7 +464,9 @@ cmd_send() {
   if ! read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
     ephemeral=1
     radio_up || {
-      printf '{"ok":false,"error":"Failed to bring up AWDL radio"}\n'
+      err_msg="$(cat "$LAST_ERR_FILE" 2>/dev/null)"
+      [ -z "$err_msg" ] && err_msg="Failed to bring up AWDL radio"
+      printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$err_msg")"
       return 1
     }
     sleep 1

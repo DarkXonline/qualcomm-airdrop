@@ -39,16 +39,66 @@ trap 'rm -f "$PID_FILE"; exit 0' TERM INT EXIT
 last_prompt=""
 last_rx_lines=0
 
+resolve_download_dir() {
+  dl_dir="/sdcard/Download/AirDrop"
+  for cfg in /data/adb/razr-airdrop/config.env "$RUN_DIR/config/config.env"; do
+    if [ -f "$cfg" ]; then
+      cfg_dir="$( ( . "$cfg" 2>/dev/null; printf '%s' "${DOWNLOAD_DIR:-}" ) )"
+      [ -n "$cfg_dir" ] && dl_dir="$cfg_dir"
+      break
+    fi
+  done
+  printf '%s' "$dl_dir"
+}
+
+scan_received_files() {
+  dl_dir="$(resolve_download_dir)"
+  [ -d "$dl_dir" ] || return 0
+
+  # Prefer cmin (handles preserved CPIO mtimes); fall back to mmin or newest files by ctime
+  candidates="$(find "$dl_dir" -maxdepth 3 -type f -cmin -2 2>/dev/null | head -n 50 || true)"
+  if [ -z "$candidates" ]; then
+    candidates="$(find "$dl_dir" -maxdepth 3 -type f -mmin -2 2>/dev/null | head -n 50 || true)"
+  fi
+  if [ -z "$candidates" ]; then
+    candidates="$(ls -1tc "$dl_dir" 2>/dev/null | head -n 10 | while IFS= read -r name; do
+      [ -f "$dl_dir/$name" ] && printf '%s\n' "$dl_dir/$name"
+    done)"
+  fi
+
+  printf '%s\n' "$candidates" | while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    uri_f="$(printf '%s' "$f" | sed 's/%/%25/g; s/ /%20/g; s/#/%23/g; s/?/%3F/g')"
+    am broadcast \
+      -a android.intent.action.MEDIA_SCANNER_SCAN_FILE \
+      -d "file://$uri_f" >/dev/null 2>&1 || true
+  done
+}
+
 check_incoming_prompt() {
   [ -f "$RX_LOG" ] || return 0
   lines="$(wc -l < "$RX_LOG" 2>/dev/null | tr -cd '0-9')"
   [ -z "$lines" ] && lines=0
+  if [ "$lines" -lt "$last_rx_lines" ]; then
+    last_rx_lines=0
+    last_prompt=""
+  fi
   [ "$lines" = "$last_rx_lines" ] && return 0
+  prev_lines="$last_rx_lines"
   last_rx_lines="$lines"
+
+  # Inspect newly appended lines for completed delivery (auto & ask modes)
+  new_buf="$(sed -n "$((prev_lines + 1)),${lines}p" "$RX_LOG" 2>/dev/null)"
+  if printf '%s\n' "$new_buf" | grep -q 'delivered'; then
+    scan_received_files &
+  fi
+  if printf '%s\n' "$new_buf" | grep -qE '(delivered|declined|the request was withdrawn|timed out)'; then
+    last_prompt=""
+  fi
 
   # Inspect tail for pending prompt vs completed/withdrawn/timed out
   tail_buf="$(tail -n 12 "$RX_LOG" 2>/dev/null)"
-  if printf '%s\n' "$tail_buf" | grep -q 'accept? \[y/N\]'; then
+  if printf '%s\n' "$tail_buf" | grep -q 'accept? \[y/N\]' && ! printf '%s\n' "$new_buf" | grep -qE '(delivered|declined|the request was withdrawn|timed out)'; then
     summary="$(printf '%s\n' "$tail_buf" | grep 'wants to send:' | tail -n 1)"
     [ -z "$summary" ] && summary="Incoming AirDrop transfer"
     if [ "$summary" != "$last_prompt" ]; then

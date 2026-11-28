@@ -112,7 +112,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun AirDropSettingsScreen(
     onRequestAddTile: () -> Unit,
@@ -129,6 +129,7 @@ private fun AirDropSettingsScreen(
 
     var nameInput by remember { mutableStateOf(state.deviceName) }
     var dirInput by remember { mutableStateOf(state.downloadDir) }
+    var dirDisplayInput by remember { mutableStateOf(formatFriendlyStoragePath(state.downloadDir)) }
     var channelInput by remember { mutableIntStateOf(state.channel) }
     var autoStartInput by remember { mutableStateOf(state.autoStart) }
     var configDirty by remember { mutableStateOf(false) }
@@ -140,6 +141,7 @@ private fun AirDropSettingsScreen(
         if (!configDirty) {
             nameInput = s.deviceName
             dirInput = s.downloadDir
+            dirDisplayInput = formatFriendlyStoragePath(s.downloadDir)
             channelInput = s.channel
             autoStartInput = s.autoStart
         }
@@ -594,21 +596,43 @@ private fun AirDropSettingsScreen(
                             shape = RoundedCornerShape(10.dp),
                         )
 
+                        val internalStorageHint = formatInternalStoragePath(dirInput)
                         OutlinedTextField(
-                            value = dirInput,
-                            onValueChange = { dirInput = it; configDirty = true },
+                            value = dirDisplayInput,
+                            onValueChange = { typed ->
+                                dirDisplayInput = typed
+                                dirInput = resolveRealStoragePath(typed)
+                                configDirty = true
+                            },
                             label = { Text("Download Directory") },
+                            supportingText = {
+                                Text(
+                                    text = internalStorageHint,
+                                    fontSize = 11.sp,
+                                    color = palette.fgSubtle,
+                                )
+                            },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
                         )
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("/sdcard/Download/AirDrop", "/sdcard/Download").forEach { preset ->
+                            val normalizedDir = dirInput
+                                .replace(Regex("^/storage/emulated/0"), "/sdcard")
+                                .trimEnd('/')
+                            listOf(
+                                "/sdcard/Download/AirDrop" to "Downloads/AirDrop",
+                                "/sdcard/Download" to "Downloads",
+                            ).forEach { (preset, label) ->
                                 FilterChip(
-                                    selected = dirInput == preset,
-                                    onClick = { dirInput = preset; configDirty = true },
-                                    label = { Text(preset.removePrefix("/sdcard/"), fontSize = 12.sp) },
+                                    selected = normalizedDir == preset,
+                                    onClick = {
+                                        dirInput = preset
+                                        dirDisplayInput = label
+                                        configDirty = true
+                                    },
+                                    label = { Text(label, fontSize = 12.sp) },
                                 )
                             }
                         }
@@ -620,11 +644,16 @@ private fun AirDropSettingsScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.fgMuted,
                             )
-                            Row(
+                            FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                listOf(6 to "Ch 6 · 2.4G", 44 to "Ch 44 · 5G", 149 to "Ch 149 · 5G").forEach { (ch, label) ->
+                                listOf(
+                                    6 to "Ch 6 (2.4 GHz · Wi-Fi coexist)",
+                                    44 to "Ch 44 (5 GHz)",
+                                    149 to "Ch 149 (5 GHz · Fast iOS)",
+                                ).forEach { (ch, label) ->
                                     FilterChip(
                                         selected = channelInput == ch,
                                         onClick = { channelInput = ch; configDirty = true },
@@ -784,6 +813,48 @@ private fun AirDropSettingsScreen(
                 }
             }
         }
+    }
+}
+
+private fun formatFriendlyStoragePath(realPath: String): String {
+    val normalized = realPath.trim().trimEnd('/')
+    val rel = when {
+        normalized == "/sdcard" || normalized == "/storage/emulated/0" -> ""
+        normalized.startsWith("/sdcard/") -> normalized.removePrefix("/sdcard/")
+        normalized.startsWith("/storage/emulated/0/") -> normalized.removePrefix("/storage/emulated/0/")
+        else -> return normalized
+    }
+    return when {
+        rel.isEmpty() -> "Internal storage"
+        rel == "Download" -> "Downloads"
+        rel.startsWith("Download/") -> "Downloads/${rel.removePrefix("Download/")}"
+        else -> "Internal storage/$rel"
+    }
+}
+
+private fun formatInternalStoragePath(realPath: String): String {
+    val normalized = realPath.trim().trimEnd('/')
+    val rel = when {
+        normalized == "/sdcard" || normalized == "/storage/emulated/0" -> ""
+        normalized.startsWith("/sdcard/") -> normalized.removePrefix("/sdcard/")
+        normalized.startsWith("/storage/emulated/0/") -> normalized.removePrefix("/storage/emulated/0/")
+        else -> return normalized
+    }
+    return if (rel.isEmpty()) "Internal storage" else "Internal storage/$rel"
+}
+
+private fun resolveRealStoragePath(displayOrRealPath: String): String {
+    val trimmed = displayOrRealPath.trim().trimEnd('/')
+    return when {
+        trimmed.isEmpty() -> "/sdcard/Download/AirDrop"
+        trimmed.startsWith("/") -> trimmed
+        trimmed.equals("Internal storage", ignoreCase = true) -> "/sdcard"
+        trimmed.startsWith("Internal storage/", ignoreCase = true) ->
+            "/sdcard/${trimmed.substring("Internal storage/".length)}"
+        trimmed.equals("Downloads", ignoreCase = true) -> "/sdcard/Download"
+        trimmed.startsWith("Downloads/", ignoreCase = true) ->
+            "/sdcard/Download/${trimmed.substring("Downloads/".length)}"
+        else -> "/sdcard/$trimmed"
     }
 }
 
