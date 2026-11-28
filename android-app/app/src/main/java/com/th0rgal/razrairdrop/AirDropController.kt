@@ -215,6 +215,7 @@ object AirDropController {
             // 1. Parse owly browse output lines (AirDrop /Discover responders)
             val rawLines = obj.optJSONArray("raw_lines") ?: JSONArray()
             val macRegex = Regex("([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
+            val ipv6LinkLocalRegex = Regex("\\[?(fe80::[0-9a-fA-F:]+)(?:%[^\\]\\s:]+)?\\]?(?::\\d+)?", RegexOption.IGNORE_CASE)
             for (i in 0 until rawLines.length()) {
                 val line = rawLines.optString(i).trim()
                 if (line.isBlank()) continue
@@ -224,12 +225,15 @@ object AirDropController {
                     line.startsWith("no AirDrop")
                 ) continue
 
-                val mac = macRegex.find(line)?.groupValues?.get(1)?.lowercase()
-                // Typical owly browse line contains name + tab/space + address/id
+                val explicitMac = macRegex.find(line)?.groupValues?.get(1)?.lowercase()
+                val ipv6Match = ipv6LinkLocalRegex.find(line)?.groupValues?.get(1)
+                val mac = explicitMac ?: ipv6Match?.let { eui64MacFromLinkLocal(it) }
+                // Typical owly browse line contains name + tab/space + [fe80::...]:port + flags
                 val cleanedName = line
-                    .replace(Regex("\\[fe80::[^\\]]+\\](:\\d+)?"), "")
+                    .replace(ipv6LinkLocalRegex, "")
                     .replace(Regex("flags=0x[0-9a-fA-F]+"), "")
                     .replace(macRegex, "")
+                    .replace(Regex("\\s+"), " ")
                     .trim(' ', '\t', '-', '(', ')', ':')
                 val key = mac ?: cleanedName.ifBlank { line }
                 merged[key] = AirDropPeer(
@@ -363,6 +367,23 @@ object AirDropController {
 
     private fun extractJsonLine(text: String): String? =
         text.lineSequence().map { it.trim() }.lastOrNull { it.startsWith("{") && it.endsWith("}") }
+
+    /**
+     * Derive the 6-byte MAC address from an EUI-64 IPv6 link-local address
+     * (e.g. fe80::1c57:dcff:fee0:54d7 -> 1e:57:dc:e0:54:d7).
+     */
+    private fun eui64MacFromLinkLocal(addr: String): String? = runCatching {
+        val bytes = java.net.InetAddress.getByName(addr).address
+        if (bytes.size != 16) return null
+        if ((bytes[11].toInt() and 0xff) != 0xff || (bytes[12].toInt() and 0xff) != 0xfe) return null
+        val b0 = (bytes[8].toInt() and 0xff) xor 0x02
+        val b1 = bytes[9].toInt() and 0xff
+        val b2 = bytes[10].toInt() and 0xff
+        val b3 = bytes[13].toInt() and 0xff
+        val b4 = bytes[14].toInt() and 0xff
+        val b5 = bytes[15].toInt() and 0xff
+        "%02x:%02x:%02x:%02x:%02x:%02x".format(b0, b1, b2, b3, b4, b5)
+    }.getOrNull()
 
     private fun parseStateJson(raw: String): AirDropState {
         val obj = JSONObject(raw)

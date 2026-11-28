@@ -61,6 +61,7 @@ class ShareActivity : ComponentActivity() {
         }
 
         val payload = extractPayload(intent)
+        AirDropBleWake.start(this)
 
         setContent {
             val useDark = isSystemInDarkTheme()
@@ -91,6 +92,7 @@ class ShareActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        AirDropBleWake.stop()
         val dirToClean = stagingDir
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { dirToClean?.deleteRecursively() }
