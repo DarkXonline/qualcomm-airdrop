@@ -15,14 +15,16 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CTL="$SCRIPT_DIR/airdropctl"
 RUN_DIR="/data/local/tmp/awdl"
+IPC_DIR="$RUN_DIR/ipc"
 PID_FILE="$RUN_DIR/airdropd.pid"
 PENDING_FILE="$RUN_DIR/pending.txt"
 RX_LOG="$RUN_DIR/receive.log"
 CMD_REQ="$RUN_DIR/cmd.req"
 CMD_RESP="$RUN_DIR/cmd.resp"
 
-mkdir -p "$RUN_DIR"
+mkdir -p "$RUN_DIR" "$IPC_DIR"
 chmod 0755 "$RUN_DIR" 2>/dev/null || true
+chmod 0777 "$IPC_DIR" 2>/dev/null || true
 
 # Ensure single instance
 if [ -f "$PID_FILE" ]; then
@@ -69,40 +71,77 @@ check_incoming_prompt() {
   fi
 }
 
-process_cmd_queue() {
-  [ -f "$CMD_REQ" ] || return 0
-  req="$(cat "$CMD_REQ" 2>/dev/null)"
-  rm -f "$CMD_REQ"
+dispatch_ctl_line() {
+  req="$1"
+  out_file="$2"
+  rc_file="$3"
+  rc=0
   case "$req" in
-    status|toggle|stop|accept|decline|ensure-radio|release-radio)
-      "$CTL" "$req" > "$CMD_RESP.tmp" 2>&1 || true
-      chmod 0644 "$CMD_RESP.tmp" 2>/dev/null || true
-      mv -f "$CMD_RESP.tmp" "$CMD_RESP"
+    status|toggle|stop|accept|decline|ensure-radio|release-radio|logs)
+      "$CTL" "$req" > "$out_file" 2>&1 || rc=$?
+      ;;
+    load|load\ --force)
+      if [ "$req" = "load --force" ]; then
+        "$CTL" load --force > "$out_file" 2>&1 || rc=$?
+      else
+        "$CTL" load > "$out_file" 2>&1 || rc=$?
+      fi
       ;;
     start\ ask|start\ auto|start\ send-only)
       mode="${req#start }"
-      "$CTL" start "$mode" > "$CMD_RESP.tmp" 2>&1 || true
-      chmod 0644 "$CMD_RESP.tmp" 2>/dev/null || true
-      mv -f "$CMD_RESP.tmp" "$CMD_RESP"
+      "$CTL" start "$mode" > "$out_file" 2>&1 || rc=$?
       ;;
     set-mode\ off|set-mode\ ask|set-mode\ auto)
       mode="${req#set-mode }"
-      "$CTL" set-mode "$mode" > "$CMD_RESP.tmp" 2>&1 || true
-      chmod 0644 "$CMD_RESP.tmp" 2>/dev/null || true
-      mv -f "$CMD_RESP.tmp" "$CMD_RESP"
+      "$CTL" set-mode "$mode" > "$out_file" 2>&1 || rc=$?
+      ;;
+    browse|browse\ *|set-config\ *|send\ *)
+      # Safe shell-quoted subcommands from AirDropController
+      sh -c "exec \"$CTL\" $req" > "$out_file" 2>&1 || rc=$?
+      ;;
+    *)
+      printf '{"error":"unsupported ipc command"}\n' > "$out_file"
+      rc=2
       ;;
   esac
+  if [ -n "$rc_file" ]; then
+    printf '%s\n' "$rc" > "$rc_file"
+    chmod 0644 "$rc_file" 2>/dev/null || true
+  fi
+  chmod 0644 "$out_file" 2>/dev/null || true
+}
+
+process_cmd_queue() {
+  # Legacy single-file IPC
+  if [ -f "$CMD_REQ" ]; then
+    req="$(cat "$CMD_REQ" 2>/dev/null)"
+    rm -f "$CMD_REQ"
+    dispatch_ctl_line "$req" "$CMD_RESP.tmp" ""
+    mv -f "$CMD_RESP.tmp" "$CMD_RESP"
+  fi
+  # Per-request rootless app IPC in $IPC_DIR/*.req
+  for req_file in "$IPC_DIR"/*.req; do
+    [ -f "$req_file" ] || continue
+    base="${req_file%.req}"
+    req="$(cat "$req_file" 2>/dev/null)"
+    rm -f "$req_file"
+    dispatch_ctl_line "$req" "${base}.resp.tmp" "${base}.rc.tmp"
+    mv -f "${base}.rc.tmp" "${base}.rc"
+    mv -f "${base}.resp.tmp" "${base}.resp"
+  done
 }
 
 echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] started pid=$$"
 tick=0
 while true; do
   process_cmd_queue
-  check_incoming_prompt
-  # Refresh state.json every ~2 seconds
-  if [ $((tick % 2)) -eq 0 ]; then
+  if [ $((tick % 5)) -eq 0 ]; then
+    check_incoming_prompt
+  fi
+  # Refresh state.json every ~2 seconds (10 * 0.2s)
+  if [ $((tick % 10)) -eq 0 ]; then
     "$CTL" status >/dev/null 2>&1 || true
   fi
   tick=$((tick + 1))
-  sleep 1
+  sleep 0.2
 done

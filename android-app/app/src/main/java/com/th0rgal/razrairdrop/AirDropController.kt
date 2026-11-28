@@ -64,6 +64,7 @@ data class SendResult(
 
 object AirDropController {
     private const val STATE_JSON_PATH = "/data/local/tmp/awdl/state.json"
+    private const val IPC_DIR_PATH = "/data/local/tmp/awdl/ipc"
     private val CTL_CANDIDATES = listOf(
         "/data/adb/modules/razr-airdrop/bin/airdropctl",
         "/data/local/tmp/awdl/airdropctl",
@@ -80,6 +81,50 @@ object AirDropController {
     }
 
     private data class ExecOutput(val exitCode: Int, val stdout: String, val stderr: String)
+
+    /**
+     * Rootless IPC via airdropd (/data/local/tmp/awdl/ipc/<id>.req -> .resp/.rc).
+     * Returns null if the IPC directory is unavailable/unwritable or airdropd doesn't reply.
+     */
+    private suspend fun runViaIpc(subcommand: String, timeoutMs: Long = 20_000L): ExecOutput? =
+        withContext(Dispatchers.IO) {
+            val ipcDir = File(IPC_DIR_PATH)
+            if (!ipcDir.isDirectory || !ipcDir.canWrite()) return@withContext null
+            val id = "${System.currentTimeMillis()}-${(Math.random() * 1_000_000).toInt()}"
+            val tmpFile = File(ipcDir, "$id.tmp")
+            val reqFile = File(ipcDir, "$id.req")
+            val respFile = File(ipcDir, "$id.resp")
+            val rcFile = File(ipcDir, "$id.rc")
+            try {
+                tmpFile.writeText(subcommand)
+                if (!tmpFile.renameTo(reqFile)) {
+                    tmpFile.delete()
+                    return@withContext null
+                }
+                val deadline = System.currentTimeMillis() + timeoutMs
+                while (System.currentTimeMillis() < deadline) {
+                    if (respFile.exists()) {
+                        val out = respFile.readText().trim()
+                        val rc = runCatching { rcFile.readText().trim().toInt() }.getOrDefault(0)
+                        respFile.delete()
+                        rcFile.delete()
+                        return@withContext ExecOutput(rc, out, "")
+                    }
+                    Thread.sleep(100)
+                }
+                reqFile.delete()
+                null
+            } catch (_: Exception) {
+                tmpFile.delete()
+                reqFile.delete()
+                null
+            }
+        }
+
+    private suspend fun runCtl(subcommand: String, timeoutMs: Long = 20_000L): ExecOutput {
+        runViaIpc(subcommand, timeoutMs)?.let { return it }
+        return runRoot(resolveCtlCommand(subcommand))
+    }
 
     private suspend fun runRoot(command: String): ExecOutput = withContext(Dispatchers.IO) {
         try {
@@ -101,24 +146,24 @@ object AirDropController {
     }
 
     suspend fun getStatus(): AirDropState {
-        val res = runRoot(resolveCtlCommand("status"))
+        val res = runCtl("status")
         return parseCommandState(res)
     }
 
     suspend fun loadDriver(force: Boolean = false): AirDropState {
         val arg = if (force) "load --force" else "load"
-        val res = runRoot(resolveCtlCommand(arg))
+        val res = runCtl(arg, timeoutMs = 30_000L)
         return parseCommandState(res)
     }
 
     suspend fun toggle(context: Context? = null): AirDropState {
-        val res = runRoot(resolveCtlCommand("toggle"))
+        val res = runCtl("toggle")
         context?.let { requestTileSync(it) }
         return parseCommandState(res)
     }
 
     suspend fun setMode(mode: ReceiveMode, context: Context? = null): AirDropState {
-        val res = runRoot(resolveCtlCommand("set-mode ${mode.wire}"))
+        val res = runCtl("set-mode ${mode.wire}")
         context?.let { requestTileSync(it) }
         return parseCommandState(res)
     }
@@ -137,23 +182,23 @@ object AirDropController {
             append(" --channel ").append(channel)
             append(" --auto-start ").append(if (autoStart) "1" else "0")
         }
-        val res = runRoot(resolveCtlCommand(cmd))
+        val res = runCtl(cmd)
         context?.let { requestTileSync(it) }
         return parseCommandState(res)
     }
 
     suspend fun ensureRadio(): AirDropState {
-        val res = runRoot(resolveCtlCommand("ensure-radio"))
+        val res = runCtl("ensure-radio")
         return parseCommandState(res)
     }
 
     suspend fun releaseRadio(): AirDropState {
-        val res = runRoot(resolveCtlCommand("release-radio"))
+        val res = runCtl("release-radio")
         return parseCommandState(res)
     }
 
     suspend fun browse(seconds: Int = 5): Pair<List<AirDropPeer>, String?> {
-        val res = runRoot(resolveCtlCommand("browse $seconds"))
+        val res = runCtl("browse $seconds", timeoutMs = (seconds + 15) * 1000L)
         if (res.exitCode == 127) {
             return emptyList<AirDropPeer>() to "Magisk module razr-airdrop is not installed."
         }
@@ -234,7 +279,7 @@ object AirDropController {
             else -> ""
         }
         val quotedFiles = filePaths.joinToString(" ") { shellQuote(it) }
-        val res = runRoot(resolveCtlCommand("send $targetArgs -- $quotedFiles"))
+        val res = runCtl("send $targetArgs -- $quotedFiles", timeoutMs = 120_000L)
         return parseSendResult(res)
     }
 
@@ -244,24 +289,24 @@ object AirDropController {
             peer.name.isNotBlank() -> "--to ${shellQuote(peer.name)}"
             else -> ""
         }
-        val res = runRoot(resolveCtlCommand("send $targetArgs --url ${shellQuote(url)}"))
+        val res = runCtl("send $targetArgs --url ${shellQuote(url)}", timeoutMs = 45_000L)
         return parseSendResult(res)
     }
 
     suspend fun acceptIncoming(context: Context? = null): Boolean {
-        val res = runRoot(resolveCtlCommand("accept"))
+        val res = runCtl("accept")
         context?.let { requestTileSync(it) }
         return res.exitCode == 0
     }
 
     suspend fun declineIncoming(context: Context? = null): Boolean {
-        val res = runRoot(resolveCtlCommand("decline"))
+        val res = runCtl("decline")
         context?.let { requestTileSync(it) }
         return res.exitCode == 0
     }
 
     suspend fun readLogs(): String {
-        val res = runRoot(resolveCtlCommand("logs"))
+        val res = runCtl("logs")
         return res.stdout.ifBlank { res.stderr.ifBlank { "No logs yet." } }
     }
 

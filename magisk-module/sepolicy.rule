@@ -26,6 +26,6 @@ allow { su magisk shell } net_data_file dir { search }
 # 7. Required network capabilities
 allow { su magisk shell } self capability { net_admin net_raw }
 
-# 8. Allow companion Android app to read /data/local/tmp/awdl/state.json
-allow untrusted_app shell_data_file dir { search read open getattr }
-allow untrusted_app shell_data_file file { read open getattr }
+# 8. Allow companion Android app to read state.json and use /data/local/tmp/awdl/ipc/ rootless IPC
+allow untrusted_app shell_data_file dir { search read write open getattr add_name remove_name }
+allow untrusted_app shell_data_file file { create read write open getattr unlink setattr }
