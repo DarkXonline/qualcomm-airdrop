@@ -1,0 +1,108 @@
+#!/system/bin/sh
+# Lightweight supervisor & state/event daemon for Razr 60 Ultra Native AirDrop.
+# Started in background by Magisk/KernelSU service.sh.
+#
+# Responsibilities:
+# 1. Keeps /data/local/tmp/awdl/state.json fresh (world-readable 0644) so the
+#    Android companion app and Quick Settings tile can read state with low latency.
+# 2. Watches receive.log in `ask` mode for incoming "wants to send:" prompts,
+#    populates pending.txt, and broadcasts ACTION_INCOMING_REQUEST to the app.
+# 3. Watches /data/local/tmp/awdl/cmd.req (optional file-based IPC channel) and
+#    executes whitelisted airdropctl commands cleanly.
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CTL="$SCRIPT_DIR/airdropctl"
+RUN_DIR="/data/local/tmp/awdl"
+PID_FILE="$RUN_DIR/airdropd.pid"
+PENDING_FILE="$RUN_DIR/pending.txt"
+RX_LOG="$RUN_DIR/receive.log"
+CMD_REQ="$RUN_DIR/cmd.req"
+CMD_RESP="$RUN_DIR/cmd.resp"
+
+mkdir -p "$RUN_DIR"
+chmod 0755 "$RUN_DIR" 2>/dev/null || true
+
+# Ensure single instance
+if [ -f "$PID_FILE" ]; then
+  old_pid="$(cat "$PID_FILE" 2>/dev/null | tr -cd '0-9')"
+  if [ -n "$old_pid" ] && [ "$old_pid" != "$$" ] && kill -0 "$old_pid" 2>/dev/null; then
+    exit 0
+  fi
+fi
+echo "$$" > "$PID_FILE"
+trap 'rm -f "$PID_FILE"; exit 0' TERM INT EXIT
+
+last_prompt=""
+last_rx_lines=0
+
+check_incoming_prompt() {
+  [ -f "$RX_LOG" ] || return 0
+  lines="$(wc -l < "$RX_LOG" 2>/dev/null | tr -cd '0-9')"
+  [ -z "$lines" ] && lines=0
+  [ "$lines" = "$last_rx_lines" ] && return 0
+  last_rx_lines="$lines"
+
+  # Inspect tail for pending prompt vs completed/withdrawn/timed out
+  tail_buf="$(tail -n 12 "$RX_LOG" 2>/dev/null)"
+  if printf '%s\n' "$tail_buf" | grep -q 'accept? \[y/N\]'; then
+    summary="$(printf '%s\n' "$tail_buf" | grep 'wants to send:' | tail -n 1)"
+    [ -z "$summary" ] && summary="Incoming AirDrop transfer"
+    if [ "$summary" != "$last_prompt" ]; then
+      last_prompt="$summary"
+      printf '%s\n' "$summary" > "$PENDING_FILE"
+      chmod 0644 "$PENDING_FILE" 2>/dev/null || true
+      am broadcast \
+        -a com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST \
+        -p com.th0rgal.razrairdrop \
+        --es summary "$summary" >/dev/null 2>&1 || true
+    fi
+  elif printf '%s\n' "$tail_buf" | grep -qE '(delivered|declined|the request was withdrawn|timed out)'; then
+    if [ -f "$PENDING_FILE" ]; then
+      rm -f "$PENDING_FILE"
+      last_prompt=""
+      am broadcast \
+        -a com.th0rgal.razrairdrop.ACTION_STATE_CHANGED \
+        -p com.th0rgal.razrairdrop >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+process_cmd_queue() {
+  [ -f "$CMD_REQ" ] || return 0
+  req="$(cat "$CMD_REQ" 2>/dev/null)"
+  rm -f "$CMD_REQ"
+  case "$req" in
+    status|toggle|stop|accept|decline|ensure-radio|release-radio)
+      "$CTL" "$req" > "$CMD_RESP.tmp" 2>&1 || true
+      chmod 0644 "$CMD_RESP.tmp" 2>/dev/null || true
+      mv -f "$CMD_RESP.tmp" "$CMD_RESP"
+      ;;
+    start\ ask|start\ auto|start\ send-only)
+      mode="${req#start }"
+      "$CTL" start "$mode" > "$CMD_RESP.tmp" 2>&1 || true
+      chmod 0644 "$CMD_RESP.tmp" 2>/dev/null || true
+      mv -f "$CMD_RESP.tmp" "$CMD_RESP"
+      ;;
+    set-mode\ off|set-mode\ ask|set-mode\ auto)
+      mode="${req#set-mode }"
+      "$CTL" set-mode "$mode" > "$CMD_RESP.tmp" 2>&1 || true
+      chmod 0644 "$CMD_RESP.tmp" 2>/dev/null || true
+      mv -f "$CMD_RESP.tmp" "$CMD_RESP"
+      ;;
+  esac
+}
+
+echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] started pid=$$"
+tick=0
+while true; do
+  process_cmd_queue
+  check_incoming_prompt
+  # Refresh state.json every ~2 seconds
+  if [ $((tick % 2)) -eq 0 ]; then
+    "$CTL" status >/dev/null 2>&1 || true
+  fi
+  tick=$((tick + 1))
+  sleep 1
+done

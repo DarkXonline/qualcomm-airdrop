@@ -67,10 +67,10 @@ index 0000000..dc45f1b
 +#endif /* _WLAN_AWDL_API_H_ */
 diff --git a/core/hdd/src/wlan_hdd_awdl.h b/core/hdd/src/wlan_hdd_awdl.h
 new file mode 100644
-index 0000000..3540d4d
+index 0000000..6a991d6
 --- /dev/null
 +++ b/core/hdd/src/wlan_hdd_awdl.h
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,565 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Concurrent SM8750 peach_v2 AWDL controller for awdlmon0 + NDI vdev.
@@ -213,21 +213,52 @@ index 0000000..3540d4d
 +	return NETDEV_TX_OK;
 +}
 +
++/* Keep dynamic_mac_list and dp_intf in sync whenever awdlmon0's MAC changes so
++ * wlan_hdd_release_intf_addr() and ucfg_dp_destroy_intf() release its slots on
++ * teardown instead of leaking pool entries across awdl_enable toggle cycles.
++ */
++static void hdd_awdl_update_mon_mac(struct hdd_context *hdd_ctx,
++				    struct hdd_adapter *mon,
++				    const uint8_t *new_mac)
++{
++	struct qdf_mac_addr mac_addr;
++
++	if (!hdd_ctx || !mon || !new_mac)
++		return;
++
++	qdf_mem_copy(mac_addr.bytes, new_mac, ETH_ALEN);
++	if (qdf_mem_cmp(mon->mac_addr.bytes, mac_addr.bytes, ETH_ALEN)) {
++		hdd_update_dynamic_mac(hdd_ctx, &mon->mac_addr, &mac_addr);
++		ucfg_dp_update_intf_mac(hdd_ctx->psoc, &mon->mac_addr,
++					&mac_addr, mon->deflink->vdev);
++		qdf_mem_copy(mon->mac_addr.bytes, mac_addr.bytes, ETH_ALEN);
++	}
++	qdf_net_update_net_device_dev_addr(mon->dev, mac_addr.bytes, ETH_ALEN);
++}
++
 +static int hdd_awdl_mon_set_mac(struct net_device *dev, void *addr)
 +{
 +	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
++	struct hdd_adapter *existing;
++	struct hdd_context *hdd_ctx;
 +	struct sockaddr *sa = addr;
 +	uint8_t *new_mac;
 +
 +	if (!adapter || !sa)
 +		return -EINVAL;
++	hdd_ctx = WLAN_HDD_GET_CTX(adapter);
++	if (!hdd_ctx)
++		return -ENODEV;
 +	new_mac = (uint8_t *)sa->sa_data;
 +	if (!is_valid_ether_addr(new_mac))
 +		return -EADDRNOTAVAIL;
 +
-+	qdf_mem_copy(adapter->mac_addr.bytes, new_mac, ETH_ALEN);
++	existing = hdd_get_adapter_by_macaddr(hdd_ctx, new_mac);
++	if (existing && existing != adapter)
++		return -EADDRINUSE;
++
++	hdd_awdl_update_mon_mac(hdd_ctx, adapter, new_mac);
 +	qdf_mem_copy(hdd_awdl_mac_addr, new_mac, ETH_ALEN);
-+	qdf_net_update_net_device_dev_addr(dev, new_mac, ETH_ALEN);
 +
 +	if (adapter == READ_ONCE(hdd_awdl_mon_adapter) &&
 +	    hdd_awdl_ndi_adapter &&
@@ -315,7 +346,6 @@ index 0000000..3540d4d
 +	wma_awdl_bridge_stop();
 +
 +	if (mon) {
-+		qdf_copy_macaddr(&mon_mac, &mon->mac_addr);
 +		rtnl_lock();
 +		mon->delete_in_progress = true;
 +		ret = osif_vdev_sync_trans_start_wait(mon->dev, &sync);
@@ -323,6 +353,7 @@ index 0000000..3540d4d
 +			osif_vdev_sync_unregister(mon->dev);
 +			osif_vdev_sync_wait_for_ops(sync);
 +
++			qdf_copy_macaddr(&mon_mac, &mon->mac_addr);
 +			mon->is_virtual_iface = true;
 +			hdd_stop_adapter(hdd_ctx, mon);
 +			hdd_deinit_adapter(hdd_ctx, mon, true);
@@ -404,8 +435,20 @@ index 0000000..3540d4d
 +	osif_vdev_sync_register(mon->dev, sync);
 +	osif_vdev_sync_trans_stop(sync);
 +
-+	qdf_mem_copy(mon->mac_addr.bytes, hdd_awdl_mac_addr, ETH_ALEN);
-+	qdf_net_update_net_device_dev_addr(mon->dev, hdd_awdl_mac_addr, ETH_ALEN);
++	{
++		struct hdd_adapter *existing =
++			hdd_get_adapter_by_macaddr(hdd_ctx, hdd_awdl_mac_addr);
++
++		if (existing && existing != mon) {
++			WRITE_ONCE(hdd_awdl_mon_adapter, mon);
++			rtnl_unlock();
++			pr_err("AWDL: mac=%pM already in use by %s\n",
++			       hdd_awdl_mac_addr, existing->dev->name);
++			ret = -EADDRINUSE;
++			goto fail;
++		}
++	}
++	hdd_awdl_update_mon_mac(hdd_ctx, mon, hdd_awdl_mac_addr);
 +	mon->dev->max_mtu = 8192;
 +	mon->dev->mtu = 8192;
 +	WRITE_ONCE(hdd_awdl_mon_adapter, mon);
@@ -523,16 +566,28 @@ index 0000000..3540d4d
 +		return -EINVAL;
 +
 +	mutex_lock(&hdd_awdl_lock);
-+	memcpy(hdd_awdl_mac_addr, mac, ETH_ALEN);
 +	mon = hdd_awdl_mon_adapter;
 +	if (mon) {
-+		qdf_mem_copy(mon->mac_addr.bytes, mac, ETH_ALEN);
-+		qdf_net_update_net_device_dev_addr(mon->dev, mac, ETH_ALEN);
++		struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(mon);
++		struct hdd_adapter *existing;
++
++		rtnl_lock();
++		existing = hdd_ctx ? hdd_get_adapter_by_macaddr(hdd_ctx, mac) : NULL;
++		if (existing && existing != mon) {
++			rtnl_unlock();
++			mutex_unlock(&hdd_awdl_lock);
++			return -EADDRINUSE;
++		}
++		memcpy(hdd_awdl_mac_addr, mac, ETH_ALEN);
++		hdd_awdl_update_mon_mac(hdd_ctx, mon, mac);
++		rtnl_unlock();
 +		if (hdd_awdl_ndi_adapter &&
 +		    test_bit(DEVICE_IFACE_OPENED, &mon->event_flags))
 +			wma_awdl_rx_filter_arm(hdd_awdl_ndi_adapter->deflink->vdev_id,
 +					       mac,
 +					       (uint16_t)READ_ONCE(hdd_awdl_freq_mhz));
++	} else {
++		memcpy(hdd_awdl_mac_addr, mac, ETH_ALEN);
 +	}
 +	mutex_unlock(&hdd_awdl_lock);
 +	return 0;
@@ -582,7 +637,7 @@ index 0000000..3540d4d
 +
 +#endif /* _WLAN_HDD_AWDL_H_ */
 diff --git a/core/hdd/src/wlan_hdd_main.c b/core/hdd/src/wlan_hdd_main.c
-index 8bbc471..a35933b 100644
+index 8bbc471..28b86b2 100644
 --- a/core/hdd/src/wlan_hdd_main.c
 +++ b/core/hdd/src/wlan_hdd_main.c
 @@ -3373,12 +3373,23 @@ bool hdd_is_valid_mac_address(const uint8_t *mac_addr)
@@ -670,7 +725,39 @@ index 8bbc471..a35933b 100644
  	hdd_stop_adapter(hdd_ctx, adapter);
  	hdd_close_adapter(hdd_ctx, adapter, true);
  
-@@ -23830,3 +23855,7 @@ static const struct kernel_param_ops timer_multiplier_ops = {
+@@ -23176,6 +23201,7 @@ wlan_hdd_add_monitor_check(struct hdd_context *hdd_ctx,
+ {
+ 	struct hdd_adapter *sta_adapter;
+ 	struct hdd_adapter *mon_adapter;
++	uint8_t *mac_addr;
+ 	uint8_t num_open_session = 0;
+ 	QDF_STATUS status;
+ 	struct hdd_adapter_create_param params = {0};
+@@ -23216,12 +23242,20 @@ wlan_hdd_add_monitor_check(struct hdd_context *hdd_ctx,
+ 
+ 	params.is_add_virtual_iface = 1;
+ 
++	mac_addr = wlan_hdd_get_intf_addr(hdd_ctx, QDF_MONITOR_MODE);
++	if (!mac_addr) {
++		hdd_err("get intf address failed");
++		if (ucfg_pkt_capture_get_mode(hdd_ctx->psoc) !=
++						PACKET_CAPTURE_MODE_DISABLE)
++			hdd_open_p2p_interface(hdd_ctx);
++		return -EINVAL;
++	}
++
+ 	mon_adapter = hdd_open_adapter(hdd_ctx, QDF_MONITOR_MODE, name,
+-				       wlan_hdd_get_intf_addr(
+-				       hdd_ctx,
+-				       QDF_MONITOR_MODE),
++				       mac_addr,
+ 				       name_assign_type, rtnl_held, &params);
+ 	if (!mon_adapter) {
++		wlan_hdd_release_intf_addr(hdd_ctx, mac_addr);
+ 		hdd_err("hdd_open_adapter failed");
+ 		if (ucfg_pkt_capture_get_mode(hdd_ctx->psoc) !=
+ 						PACKET_CAPTURE_MODE_DISABLE)
+@@ -23830,3 +23864,7 @@ static const struct kernel_param_ops timer_multiplier_ops = {
  };
  
  module_param_cb(timer_multiplier, &timer_multiplier_ops, NULL, 0644);
