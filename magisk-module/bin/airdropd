@@ -5,22 +5,28 @@
 # Responsibilities:
 # 1. Keeps /data/local/tmp/awdl/state.json fresh (world-readable 0644) so the
 #    Android companion app and Quick Settings tile can read state with low latency.
-# 2. Watches receive.log in `ask` mode for incoming "wants to send:" prompts,
-#    populates pending.txt, and broadcasts ACTION_INCOMING_REQUEST to the app.
-# 3. Watches /data/local/tmp/awdl/cmd.req (optional file-based IPC channel) and
-#    executes whitelisted airdropctl commands cleanly.
+# 2. Watches receive.log in `ask` mode for incoming "wants to send:" / "accept? [y/N]"
+#    prompts (including trailing lines without a newline), populates pending.txt,
+#    and broadcasts ACTION_INCOMING_REQUEST to the app.
+# 3. Enforces an iOS-style 10-minute (600s) idle auto-off timer while discoverable
+#    so awdlmon0 never stays up indefinitely blocking new WPA2 Wi-Fi joins.
+# 4. Watches /data/local/tmp/awdl/ipc/*.req (and legacy cmd.req) for rootless IPC
+#    and executes whitelisted airdropctl commands cleanly.
 
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-CTL="$SCRIPT_DIR/airdropctl"
-RUN_DIR="/data/local/tmp/awdl"
+CTL="${CTL:-$SCRIPT_DIR/airdropctl}"
+RUN_DIR="${RUN_DIR:-/data/local/tmp/awdl}"
 IPC_DIR="$RUN_DIR/ipc"
 PID_FILE="$RUN_DIR/airdropd.pid"
+STATE_FILE="$RUN_DIR/state.json"
 PENDING_FILE="$RUN_DIR/pending.txt"
 RX_LOG="$RUN_DIR/receive.log"
+RX_PID_FILE="$RUN_DIR/receive.pid"
 CMD_REQ="$RUN_DIR/cmd.req"
 CMD_RESP="$RUN_DIR/cmd.resp"
+DISCOVERABLE_TIMEOUT_SECS="${DISCOVERABLE_TIMEOUT_SECS:-600}"
 
 mkdir -p "$RUN_DIR" "$IPC_DIR"
 chmod 0755 "$RUN_DIR" 2>/dev/null || true
@@ -34,10 +40,104 @@ if [ -f "$PID_FILE" ]; then
   fi
 fi
 echo "$$" > "$PID_FILE"
-trap 'rm -f "$PID_FILE"; exit 0' TERM INT EXIT
+trap 'rm -f "$PID_FILE" "$RUN_DIR/.rx_tail.tmp"; exit 0' TERM INT EXIT
 
-last_prompt=""
-last_rx_lines=0
+last_prompt_key=""
+last_rx_bytes=0
+discoverable_since=0
+last_rx_pid=""
+auto_off_rx_bytes=0
+NOW_SECS=0
+
+update_now_secs() {
+  NOW_SECS=""
+  if [ -r /proc/uptime ]; then
+    IFS='. ' read -r NOW_SECS _ < /proc/uptime 2>/dev/null || true
+  fi
+  case "$NOW_SECS" in
+    ''|*[!0-9]*)
+      NOW_SECS="$(date +%s 2>/dev/null | tr -cd '0-9')"
+      [ -z "$NOW_SECS" ] && NOW_SECS=0
+      ;;
+  esac
+}
+
+file_byte_size() {
+  if [ -f "$1" ]; then
+    sz="$(wc -c < "$1" 2>/dev/null | tr -cd '0-9')"
+    printf '%s' "${sz:-0}"
+  else
+    printf '0'
+  fi
+}
+
+broadcast_incoming_request() {
+  summary="$1"
+  am broadcast \
+    -a com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST \
+    -n com.th0rgal.razrairdrop/.AirDropBroadcastReceiver \
+    -f 0x01000020 \
+    --es summary "$summary" >/dev/null 2>&1 || true
+}
+
+broadcast_state_changed() {
+  am broadcast \
+    -a com.th0rgal.razrairdrop.ACTION_STATE_CHANGED \
+    -n com.th0rgal.razrairdrop/.AirDropBroadcastReceiver \
+    -f 0x01000020 >/dev/null 2>&1 || true
+}
+
+is_discoverable() {
+  [ -f "$STATE_FILE" ] || return 1
+  grep -q '"discoverable":true' "$STATE_FILE" 2>/dev/null || return 1
+  grep -qE '"mode":"(ask|auto)"' "$STATE_FILE" 2>/dev/null
+}
+
+check_auto_off() {
+  update_now_secs
+  if is_discoverable; then
+    cur_rx_pid=""
+    [ -f "$RX_PID_FILE" ] && cur_rx_pid="$(cat "$RX_PID_FILE" 2>/dev/null | tr -cd '0-9')"
+    cur_rx_bytes="$(file_byte_size "$RX_LOG")"
+
+    if [ "$discoverable_since" -eq 0 ]; then
+      discoverable_since="$NOW_SECS"
+      last_rx_pid="$cur_rx_pid"
+      auto_off_rx_bytes="$cur_rx_bytes"
+      echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] discoverable timer started (timeout=${DISCOVERABLE_TIMEOUT_SECS}s)"
+    else
+      if [ "$NOW_SECS" -lt "$discoverable_since" ]; then
+        discoverable_since="$NOW_SECS"
+      fi
+      if [ -n "$cur_rx_pid" ] && [ "$cur_rx_pid" != "$last_rx_pid" ]; then
+        discoverable_since="$NOW_SECS"
+        last_rx_pid="$cur_rx_pid"
+        auto_off_rx_bytes="$cur_rx_bytes"
+      elif [ "$cur_rx_bytes" -ne "$auto_off_rx_bytes" ]; then
+        # receive.log grew (or restarted): reset idle auto-off timer on activity/transfer
+        discoverable_since="$NOW_SECS"
+        auto_off_rx_bytes="$cur_rx_bytes"
+      fi
+    fi
+
+    elapsed=$((NOW_SECS - discoverable_since))
+    if [ "$DISCOVERABLE_TIMEOUT_SECS" -gt 0 ] && [ "$elapsed" -ge "$DISCOVERABLE_TIMEOUT_SECS" ]; then
+      echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] auto-off: idle discoverable for ${elapsed}s (>= ${DISCOVERABLE_TIMEOUT_SECS}s); running set-mode off"
+      "$CTL" set-mode off >/dev/null 2>&1 || true
+      broadcast_state_changed
+      discoverable_since=0
+      last_rx_pid=""
+      auto_off_rx_bytes=0
+      last_prompt_key=""
+    fi
+  else
+    if [ "$discoverable_since" -ne 0 ]; then
+      discoverable_since=0
+      last_rx_pid=""
+      auto_off_rx_bytes=0
+    fi
+  fi
+}
 
 resolve_download_dir() {
   dl_dir="/sdcard/Download/AirDrop"
@@ -77,46 +177,116 @@ scan_received_files() {
 
 check_incoming_prompt() {
   [ -f "$RX_LOG" ] || return 0
-  lines="$(wc -l < "$RX_LOG" 2>/dev/null | tr -cd '0-9')"
-  [ -z "$lines" ] && lines=0
-  if [ "$lines" -lt "$last_rx_lines" ]; then
-    last_rx_lines=0
-    last_prompt=""
-  fi
-  [ "$lines" = "$last_rx_lines" ] && return 0
-  prev_lines="$last_rx_lines"
-  last_rx_lines="$lines"
-
-  # Inspect newly appended lines for completed delivery (auto & ask modes)
-  new_buf="$(sed -n "$((prev_lines + 1)),${lines}p" "$RX_LOG" 2>/dev/null)"
-  if printf '%s\n' "$new_buf" | grep -q 'delivered'; then
-    scan_received_files &
-  fi
-  if printf '%s\n' "$new_buf" | grep -qE '(delivered|declined|the request was withdrawn|timed out)'; then
-    last_prompt=""
-  fi
-
-  # Inspect tail for pending prompt vs completed/withdrawn/timed out
-  tail_buf="$(tail -n 12 "$RX_LOG" 2>/dev/null)"
-  if printf '%s\n' "$tail_buf" | grep -q 'accept? \[y/N\]' && ! printf '%s\n' "$new_buf" | grep -qE '(delivered|declined|the request was withdrawn|timed out)'; then
-    summary="$(printf '%s\n' "$tail_buf" | grep 'wants to send:' | tail -n 1)"
-    [ -z "$summary" ] && summary="Incoming AirDrop transfer"
-    if [ "$summary" != "$last_prompt" ]; then
-      last_prompt="$summary"
-      printf '%s\n' "$summary" > "$PENDING_FILE"
-      chmod 0644 "$PENDING_FILE" 2>/dev/null || true
-      am broadcast \
-        -a com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST \
-        -p com.th0rgal.razrairdrop \
-        --es summary "$summary" >/dev/null 2>&1 || true
-    fi
-  elif printf '%s\n' "$tail_buf" | grep -qE '(delivered|declined|the request was withdrawn|timed out)'; then
+  rx_bytes="$(file_byte_size "$RX_LOG")"
+  if [ "$rx_bytes" -lt "$last_rx_bytes" ]; then
+    last_rx_bytes=0
+    last_prompt_key=""
     if [ -f "$PENDING_FILE" ]; then
       rm -f "$PENDING_FILE"
-      last_prompt=""
-      am broadcast \
-        -a com.th0rgal.razrairdrop.ACTION_STATE_CHANGED \
-        -p com.th0rgal.razrairdrop >/dev/null 2>&1 || true
+      "$CTL" status >/dev/null 2>&1 || true
+      broadcast_state_changed
+    fi
+  fi
+  [ "$rx_bytes" -eq "$last_rx_bytes" ] && return 0
+
+  prev_bytes="$last_rx_bytes"
+  last_rx_bytes="$rx_bytes"
+
+  # Read newly appended bytes (detects trailing prompts even with NO trailing newline!)
+  if [ "$prev_bytes" -eq 0 ]; then
+    new_buf="$(cat "$RX_LOG" 2>/dev/null)"
+  else
+    new_buf="$(tail -c +$((prev_bytes + 1)) "$RX_LOG" 2>/dev/null)"
+  fi
+
+  # Trigger MediaScanner on completed delivery (auto & ask modes)
+  if printf '%s\n' "$new_buf" | grep -qi 'delivered'; then
+    scan_received_files &
+  fi
+
+  # Walk the recent tail of receive.log with a guaranteed trailing newline so
+  # `read` always visits a partial trailing `accept? [y/N] ` line.
+  tmp_tail="$RUN_DIR/.rx_tail.tmp"
+  tail -n 40 "$RX_LOG" 2>/dev/null > "$tmp_tail"
+  printf '\n' >> "$tmp_tail"
+
+  prompt_active=0
+  in_offer=0
+  offer_header=""
+  offer_files=""
+  offer_count=0
+
+  while IFS= read -r raw_line; do
+    line="$(printf '%s' "$raw_line" | tr -d '\r')"
+
+    if printf '%s\n' "$line" | grep -qi 'wants to send:'; then
+      offer_header="$line"
+      offer_files=""
+      offer_count=0
+      in_offer=1
+      prompt_active=0
+    elif [ "$in_offer" = "1" ]; then
+      if printf '%s\n' "$line" | grep -qiE 'accept\?[[:space:]]*\[[yn]/[yn]'; then
+        in_offer=0
+      elif printf '%s\n' "$line" | grep -qiE '(delivered|declined|the request was withdrawn|timed out|transfer failed)'; then
+        in_offer=0
+      else
+        trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        if [ -n "$trimmed" ]; then
+          offer_count=$((offer_count + 1))
+          if [ "$offer_count" -eq 1 ]; then
+            offer_files="$trimmed"
+          elif [ "$offer_count" -eq 2 ]; then
+            offer_files="$offer_files, $trimmed"
+          fi
+        fi
+      fi
+    fi
+
+    # Detect prompt (case-insensitive, with or without trailing newline)
+    if printf '%s\n' "$line" | grep -qiE 'accept\?[[:space:]]*\[[yn]/[yn]'; then
+      prompt_active=1
+      in_offer=0
+    fi
+
+    # Check terminal outcomes AFTER prompt detection (not elif!) because owly writes
+    # `accept? [y/N] ` without a newline, so `delivered`/`declined`/`the request was withdrawn`/
+    # `timed out`/`transfer failed` can appear on the same line after the prompt.
+    if printf '%s\n' "$line" | grep -qiE '(delivered|declined|the request was withdrawn|timed out|transfer failed)'; then
+      prompt_active=0
+      in_offer=0
+    fi
+  done < "$tmp_tail"
+  rm -f "$tmp_tail"
+
+  if [ "$prompt_active" = "1" ]; then
+    prompt_num="$(grep -ciE 'accept\?[[:space:]]*\[[yn]/[yn]' "$RX_LOG" 2>/dev/null | tr -cd '0-9')"
+    [ -z "$prompt_num" ] && prompt_num=1
+    if [ -n "$offer_header" ] && [ -n "$offer_files" ]; then
+      if [ "$offer_count" -gt 2 ]; then
+        summary="$offer_header $offer_files (+$((offer_count - 2)) more)"
+      else
+        summary="$offer_header $offer_files"
+      fi
+    elif [ -n "$offer_header" ]; then
+      summary="$offer_header"
+    else
+      summary="Incoming AirDrop transfer"
+    fi
+    prompt_key="${prompt_num}:${summary}"
+    if [ "$prompt_key" != "$last_prompt_key" ]; then
+      last_prompt_key="$prompt_key"
+      printf '%s\n' "$summary" > "$PENDING_FILE"
+      chmod 0644 "$PENDING_FILE" 2>/dev/null || true
+      "$CTL" status >/dev/null 2>&1 || true
+      echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] incoming prompt #$prompt_num: $summary"
+      broadcast_incoming_request "$summary"
+    fi
+  else
+    if [ -f "$PENDING_FILE" ]; then
+      rm -f "$PENDING_FILE"
+      "$CTL" status >/dev/null 2>&1 || true
+      broadcast_state_changed
     fi
   fi
 }
@@ -154,6 +324,20 @@ dispatch_ctl_line() {
       rc=2
       ;;
   esac
+  # Keep auto-off timer aligned with explicit user commands
+  case "$req" in
+    start\ ask|start\ auto|set-mode\ ask|set-mode\ auto|accept|decline)
+      update_now_secs
+      discoverable_since="$NOW_SECS"
+      auto_off_rx_bytes="$(file_byte_size "$RX_LOG")"
+      ;;
+    stop|set-mode\ off)
+      discoverable_since=0
+      last_rx_pid=""
+      auto_off_rx_bytes=0
+      last_prompt_key=""
+      ;;
+  esac
   if [ -n "$rc_file" ]; then
     printf '%s\n' "$rc" > "$rc_file"
     chmod 0644 "$rc_file" 2>/dev/null || true
@@ -181,16 +365,21 @@ process_cmd_queue() {
   done
 }
 
-echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] started pid=$$"
+echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] started pid=$$ (auto-off=${DISCOVERABLE_TIMEOUT_SECS}s)"
 tick=0
 while true; do
   process_cmd_queue
-  if [ $((tick % 5)) -eq 0 ]; then
-    check_incoming_prompt
-  fi
   # Refresh state.json every ~2 seconds (10 * 0.2s)
   if [ $((tick % 10)) -eq 0 ]; then
     "$CTL" status >/dev/null 2>&1 || true
+  fi
+  # Check incoming Ask-mode prompt every ~0.4s for snappy heads-up popups
+  if [ $((tick % 2)) -eq 0 ]; then
+    check_incoming_prompt
+  fi
+  # Enforce idle discoverable auto-off every ~1s
+  if [ $((tick % 5)) -eq 0 ]; then
+    check_auto_off
   fi
   tick=$((tick + 1))
   sleep 0.2

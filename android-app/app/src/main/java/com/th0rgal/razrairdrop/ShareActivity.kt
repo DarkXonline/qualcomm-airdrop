@@ -11,27 +11,33 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.th0rgal.razrairdrop.ui.theme.LocalOrbPalette
@@ -48,9 +54,15 @@ private sealed interface SharePayload {
     data object Empty : SharePayload
 }
 
+/** Transfer state for a single peer cell in the AirDrop grid. */
+private enum class PeerState { IDLE, SENDING, SENT, FAILED }
+
 class ShareActivity : ComponentActivity() {
 
+    /** Set to null once AirDropTransferService has taken ownership (so onDestroy doesn't double-delete). */
     private var stagingDir: File? = null
+    /** True while a service-owned transfer is in-flight (don't clean up on destroy). */
+    private var transferHandedOff = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,7 +73,10 @@ class ShareActivity : ComponentActivity() {
         }
 
         val payload = extractPayload(intent)
-        AirDropBleWake.start(this)
+        AirDropBleWake.setShareActive(this, true)
+        AirDropController.readCachedState()?.let { state ->
+            AirDropBleWake.setDiscoverableActive(this, state.discoverable)
+        }
 
         setContent {
             val useDark = isSystemInDarkTheme()
@@ -84,6 +99,16 @@ class ShareActivity : ComponentActivity() {
                 ShareSheetScreen(
                     payload = payload,
                     stageFiles = { uris -> stageContentUris(uris) },
+                    onHandOffToService = { peer, filePaths, url ->
+                        transferHandedOff = true
+                        val dir = stagingDir   // service takes ownership
+                        stagingDir = null
+                        if (filePaths != null) {
+                            AirDropTransferService.startSend(this, peer, filePaths, dir)
+                        } else if (url != null) {
+                            AirDropTransferService.startSendUrl(this, peer, url, dir)
+                        }
+                    },
                     onDismiss = { finish() },
                 )
             }
@@ -92,11 +117,17 @@ class ShareActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        AirDropBleWake.stop()
-        val dirToClean = stagingDir
-        CoroutineScope(Dispatchers.IO).launch {
-            runCatching { dirToClean?.deleteRecursively() }
-            AirDropController.releaseRadio()
+        AirDropController.readCachedState()?.let { state ->
+            AirDropBleWake.setDiscoverableActive(this, state.discoverable)
+        }
+        AirDropBleWake.setShareActive(this, false)
+        if (!transferHandedOff) {
+            // Service hasn't taken over — clean up ourselves
+            val dirToClean = stagingDir
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { dirToClean?.deleteRecursively() }
+                AirDropController.releaseRadio()
+            }
         }
     }
 
@@ -179,7 +210,7 @@ class ShareActivity : ComponentActivity() {
                     continue
                 }
                 val rawName = queryDisplayName(uri)
-                    .replace(Regex("[/\\\\\\x00]"), "_")
+                    .replace(Regex("[/\\\\\u0000]"), "_")
                     .ifBlank { "file" }
                 var safeName = rawName
                 var n = 2
@@ -208,22 +239,28 @@ class ShareActivity : ComponentActivity() {
 private fun ShareSheetScreen(
     payload: SharePayload,
     stageFiles: suspend (List<Uri>) -> List<String>,
+    onHandOffToService: (peer: AirDropPeer, filePaths: List<String>?, url: String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalOrbPalette.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var peers by remember { mutableStateOf<List<AirDropPeer>>(emptyList()) }
     var scanning by remember { mutableStateOf(true) }
-    var sendingPeer by remember { mutableStateOf<AirDropPeer?>(null) }
-    var statusMessage by remember { mutableStateOf("Starting AWDL radio & scanning…") }
-    var sendResult by remember { mutableStateOf<SendResult?>(null) }
+    var statusMessage by remember { mutableStateOf("Starting AWDL radio & scanning\u2026") }
+
+    // Per-peer send state
+    var peerStates by remember { mutableStateOf<Map<String, PeerState>>(emptyMap()) }
+    // Set to true once any transfer was handed off (so we can auto-dismiss)
+    var transferStarted by remember { mutableStateOf(false) }
 
     fun scanPeers() {
         scope.launch {
             scanning = true
-            statusMessage = "Scanning for nearby AirDrop devices…"
+            statusMessage = "Scanning for nearby AirDrop devices\u2026"
             val state = AirDropController.ensureRadio()
+            AirDropBleWake.setDiscoverableActive(context, state.discoverable)
             if (!state.moduleInstalled || !state.rootAvailable) {
                 statusMessage = state.lastError.ifBlank { "AirDrop backend unavailable" }
                 scanning = false
@@ -231,10 +268,11 @@ private fun ShareSheetScreen(
             }
             val (found, err) = AirDropController.browse(5)
             peers = found
+            peerStates = found.associate { it.id to PeerState.IDLE }
             statusMessage = when {
                 err != null -> err
                 found.isEmpty() -> "No receivers found yet. Ensure AirDrop is set to Everyone on the receiving device."
-                else -> "Select a device to send"
+                else -> "Tap a device to send"
             }
             scanning = false
         }
@@ -246,6 +284,14 @@ private fun ShareSheetScreen(
             statusMessage = "Nothing shareable in intent"
         } else {
             scanPeers()
+        }
+    }
+
+    // Auto-dismiss once we've handed off to the service
+    LaunchedEffect(transferStarted) {
+        if (transferStarted) {
+            kotlinx.coroutines.delay(600)
+            onDismiss()
         }
     }
 
@@ -270,27 +316,40 @@ private fun ShareSheetScreen(
                 .fillMaxWidth()
                 .clickable(enabled = false, onClick = {})
                 .navigationBarsPadding(),
-            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             color = palette.surface,
             border = BorderStroke(1.dp, palette.border),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(top = 12.dp, bottom = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(0.dp),
             ) {
+                // Drag handle
+                Box(
+                    modifier = Modifier
+                        .size(width = 36.dp, height = 4.dp)
+                        .clip(CircleShape)
+                        .background(palette.border),
+                )
+
+                Spacer(Modifier.height(14.dp))
+
                 // Header
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Share via AirDrop",
+                            text = "AirDrop",
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Bold,
                             color = palette.fgStrong,
                         )
                         Text(
@@ -306,171 +365,311 @@ private fun ShareSheetScreen(
                     }
                 }
 
-                HorizontalDivider(color = palette.border)
+                Spacer(Modifier.height(12.dp))
 
-                // Status row
+                // Status line
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        if (scanning || sendingPeer != null) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = palette.blue,
-                            )
-                        } else if (sendResult != null) {
-                            Icon(
-                                imageVector = if (sendResult!!.ok) Icons.Rounded.CheckCircle else Icons.Rounded.Error,
-                                contentDescription = null,
-                                tint = if (sendResult!!.ok) palette.green else palette.red,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        Text(
-                            text = statusMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = when {
-                                sendResult?.ok == true -> palette.green
-                                sendResult?.ok == false -> palette.red
-                                else -> palette.fgMuted
-                            },
+                    if (scanning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = palette.blue,
                         )
                     }
-
-                    if (!scanning && sendingPeer == null && payload !is SharePayload.Empty) {
-                        TextButton(onClick = { scanPeers() }) {
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.fgMuted,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!scanning && payload !is SharePayload.Empty) {
+                        TextButton(
+                            onClick = { scanPeers() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
                             Text("Rescan", color = palette.blue, fontSize = 12.sp)
                         }
                     }
                 }
 
-                // Discovered peers list
-                if (peers.isNotEmpty()) {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 280.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                Spacer(Modifier.height(16.dp))
+
+                // ── Apple AirDrop-style circular peer grid ──────────────────
+                if (scanning && peers.isEmpty()) {
+                    // Pulsing radar ring while scanning
+                    ScanningPlaceholder(palette = palette)
+                } else if (peers.isEmpty()) {
+                    Text(
+                        text = "No devices found",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.fgSubtle,
+                        modifier = Modifier.padding(vertical = 32.dp),
+                    )
+                } else {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         items(peers, key = { it.id }) { peer ->
-                            val isSendingThis = sendingPeer?.id == peer.id
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable(enabled = sendingPeer == null && payload !is SharePayload.Empty) {
-                                        scope.launch {
-                                            sendingPeer = peer
-                                            sendResult = null
-                                            statusMessage = "Sending to ${peer.displayTitle}…"
-                                            val result = when (payload) {
-                                                is SharePayload.Files -> {
-                                                    val staged = stageFiles(payload.uris)
-                                                    AirDropController.sendFiles(peer, staged)
-                                                }
-                                                is SharePayload.Link -> AirDropController.sendUrl(peer, payload.url)
-                                                SharePayload.Empty -> SendResult(false, "Empty payload")
-                                            }
-                                            sendingPeer = null
-                                            sendResult = result
-                                            statusMessage = result.message
-                                        }
-                                    },
-                                shape = RoundedCornerShape(12.dp),
-                                color = palette.surfaceHover,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (isSendingThis) palette.blue else palette.border,
-                                ),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        modifier = Modifier.weight(1f),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .clip(CircleShape)
-                                                .background(palette.surface),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.LaptopMac,
-                                                contentDescription = null,
-                                                tint = if (peer.discoveredViaAirDrop) palette.green else palette.fgStrong,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                        }
-                                        Column {
-                                            Text(
-                                                text = peer.displayTitle,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                color = palette.fgStrong,
-                                            )
-                                            peer.mac?.let { mac ->
-                                                Text(
-                                                    text = mac,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 11.sp,
-                                                    color = palette.fgSubtle,
-                                                )
-                                            }
-                                        }
-                                    }
+                            val state = peerStates[peer.id] ?: PeerState.IDLE
+                            val canTap = !scanning && peerStates.values.none {
+                                it == PeerState.SENDING
+                            } && state == PeerState.IDLE && payload !is SharePayload.Empty
 
-                                    if (isSendingThis) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(18.dp),
-                                            strokeWidth = 2.dp,
-                                            color = palette.blue,
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Rounded.Send,
-                                            contentDescription = "Send",
-                                            tint = palette.fgMuted,
-                                            modifier = Modifier.size(18.dp),
-                                        )
+                            AirDropPeerCell(
+                                peer = peer,
+                                state = state,
+                                clickable = canTap,
+                                palette = palette,
+                                onClick = {
+                                    scope.launch {
+                                        peerStates = peerStates + (peer.id to PeerState.SENDING)
+                                        statusMessage = "Sending to ${peer.displayTitle}\u2026"
+
+                                        // Stage files, then hand off immediately to the service
+                                        val filePaths: List<String>?
+                                        val url: String?
+                                        when (payload) {
+                                            is SharePayload.Files -> {
+                                                filePaths = stageFiles(payload.uris)
+                                                url = null
+                                            }
+                                            is SharePayload.Link -> {
+                                                filePaths = null
+                                                url = payload.url
+                                            }
+                                            SharePayload.Empty -> {
+                                                filePaths = null
+                                                url = null
+                                            }
+                                        }
+                                        onHandOffToService(peer, filePaths, url)
+                                        peerStates = peerStates + (peer.id to PeerState.SENDING)
+                                        statusMessage = "Sending to ${peer.displayTitle}\u2026 (see notification)"
+                                        transferStarted = true
                                     }
-                                }
-                            }
+                                },
+                            )
                         }
                     }
                 }
 
-                // Done button after transfer completes
-                if (sendResult != null) {
-                    Button(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(44.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.fgStrong,
-                            contentColor = palette.bg,
-                        ),
-                    ) {
-                        Text(if (sendResult!!.ok) "Done" else "Close")
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
+}
+
+/** Circular peer avatar cell — the core Apple AirDrop visual. */
+@Composable
+private fun AirDropPeerCell(
+    peer: AirDropPeer,
+    state: PeerState,
+    clickable: Boolean,
+    palette: com.th0rgal.razrairdrop.ui.theme.OrbPalette,
+    onClick: () -> Unit,
+    avatarSize: Dp = 68.dp,
+) {
+    val ringColor = when (state) {
+        PeerState.SENDING -> palette.blue
+        PeerState.SENT -> palette.green
+        PeerState.FAILED -> palette.red
+        PeerState.IDLE -> Color.Transparent
+    }
+
+    // Animated indeterminate ring sweep while SENDING
+    val infiniteTransition = rememberInfiniteTransition(label = "ring")
+    val sweepAngle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "sweep",
+    )
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .width(avatarSize + 16.dp)
+            .clickable(enabled = clickable, onClick = onClick),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.size(avatarSize + 6.dp),  // extra room for ring
+        ) {
+            // Progress ring (drawn via Canvas for precise arc)
+            if (state != PeerState.IDLE) {
+                androidx.compose.foundation.Canvas(
+                    modifier = Modifier.matchParentSize()
+                ) {
+                    val stroke = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+                    val diameter = size.minDimension - stroke.width
+                    val topLeft = androidx.compose.ui.geometry.Offset(
+                        (size.width - diameter) / 2f,
+                        (size.height - diameter) / 2f,
+                    )
+                    val arcSize = androidx.compose.ui.geometry.Size(diameter, diameter)
+                    when (state) {
+                        PeerState.SENDING -> {
+                            // Animated indeterminate arc
+                            drawArc(
+                                color = ringColor,
+                                startAngle = sweepAngle,
+                                sweepAngle = 240f,
+                                useCenter = false,
+                                topLeft = topLeft,
+                                size = arcSize,
+                                style = stroke,
+                            )
+                        }
+                        else -> {
+                            // Full ring for SENT / FAILED
+                            drawArc(
+                                color = ringColor,
+                                startAngle = -90f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                topLeft = topLeft,
+                                size = arcSize,
+                                style = stroke,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Avatar circle
+            Box(
+                modifier = Modifier
+                    .size(avatarSize)
+                    .clip(CircleShape)
+                    .background(
+                        when (state) {
+                            PeerState.SENT -> palette.green.copy(alpha = 0.12f)
+                            PeerState.FAILED -> palette.red.copy(alpha = 0.12f)
+                            else -> palette.surfaceHover
+                        }
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                when (state) {
+                    PeerState.SENDING -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(28.dp),
+                            strokeWidth = 2.5.dp,
+                            color = palette.blue,
+                        )
+                    }
+                    PeerState.SENT -> {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "Sent",
+                            tint = palette.green,
+                            modifier = Modifier.size(32.dp),
+                        )
+                    }
+                    PeerState.FAILED -> {
+                        Icon(
+                            imageVector = Icons.Rounded.Error,
+                            contentDescription = "Failed",
+                            tint = palette.red,
+                            modifier = Modifier.size(32.dp),
+                        )
+                    }
+                    PeerState.IDLE -> {
+                        Icon(
+                            imageVector = peer.kind.toIcon(),
+                            contentDescription = peer.displayTitle,
+                            tint = if (peer.discoveredViaAirDrop) palette.green else palette.fgStrong,
+                            modifier = Modifier.size(30.dp),
+                        )
                     }
                 }
             }
         }
+
+        // Device name (bold) + signal caption
+        Text(
+            text = peer.displayTitle,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.fgStrong,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
+
+        val caption = when (state) {
+            PeerState.SENDING -> "Sending\u2026"
+            PeerState.SENT -> "Sent"
+            PeerState.FAILED -> "Failed"
+            PeerState.IDLE -> peer.displaySubtitle.ifBlank {
+                if (peer.discoveredViaAirDrop) "AirDrop" else "AWDL"
+            }
+        }
+        if (caption.isNotBlank()) {
+            Text(
+                text = caption,
+                style = MaterialTheme.typography.labelSmall,
+                color = when (state) {
+                    PeerState.SENT -> palette.green
+                    PeerState.FAILED -> palette.red
+                    else -> palette.fgSubtle
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+        }
     }
+}
+
+/** Pulsing radar animation shown while scanning with no peers yet. */
+@Composable
+private fun ScanningPlaceholder(palette: com.th0rgal.razrairdrop.ui.theme.OrbPalette) {
+    val infiniteTransition = rememberInfiniteTransition(label = "radar")
+    val pulse by infiniteTransition.animateFloat(
+        initialValue = 0.3f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "pulse",
+    )
+    Box(
+        modifier = Modifier
+            .padding(vertical = 24.dp)
+            .size(68.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(68.dp),
+            strokeWidth = 2.dp,
+            color = palette.blue.copy(alpha = pulse),
+        )
+        Icon(
+            imageVector = Icons.Rounded.Radar,
+            contentDescription = null,
+            tint = palette.blue.copy(alpha = pulse),
+            modifier = Modifier.size(28.dp),
+        )
+    }
+}
+
+private fun DeviceKind.toIcon(): ImageVector = when (this) {
+    DeviceKind.PHONE -> Icons.Rounded.Smartphone
+    DeviceKind.LAPTOP -> Icons.Rounded.LaptopMac
+    DeviceKind.TABLET -> Icons.Rounded.TabletMac
+    DeviceKind.OTHER -> Icons.Rounded.Devices
 }
