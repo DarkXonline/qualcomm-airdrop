@@ -159,9 +159,12 @@ class AirDropIslandOverlay(private val context: Context) {
         } else null
         val rect = insets?.displayCutout?.boundingRectTop
         if (rect != null && !rect.isEmpty) {
-            cutoutCenterY  = rect.exactCenterY()
-            cutoutDiameter = rect.height().toFloat()
-            Log.d(TAG, "Cutout: centerY=$cutoutCenterY diameter=$cutoutDiameter (from DisplayCutout)")
+            // boundingRectTop spans from y=0 to the bottom of the cutout; use rect.width()
+            // clamped to a tight physical lens size (~20 dp) and anchor to rect.bottom.
+            val lensDiam = rect.width().toFloat().coerceIn(dpToPx(14f), dpToPx(20f))
+            cutoutDiameter = lensDiam
+            cutoutCenterY  = (rect.bottom.toFloat() - lensDiam / 2f).coerceAtLeast(dpToPx(18f))
+            Log.d(TAG, "Cutout: centerY=$cutoutCenterY diameter=$cutoutDiameter (rect=$rect)")
         } else {
             // Razr 60 Ultra typical: ~44 px camera diameter, centre ~40 px from top
             cutoutCenterY  = dpToPx(20f)
