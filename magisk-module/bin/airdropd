@@ -26,6 +26,9 @@ RX_LOG="$RUN_DIR/receive.log"
 RX_PID_FILE="$RUN_DIR/receive.pid"
 CMD_REQ="$RUN_DIR/cmd.req"
 CMD_RESP="$RUN_DIR/cmd.resp"
+# Peer list cache written by `airdropctl start` (owly --peers-file); default keeps
+# `set -u` happy when airdropd is started by service.sh without an exported env.
+PEERS_FILE="${PEERS_FILE:-$RUN_DIR/peers.txt}"
 DISCOVERABLE_TIMEOUT_SECS="${DISCOVERABLE_TIMEOUT_SECS:-600}"
 PEER_NAMES_FILE="$RUN_DIR/peer_names.tsv"
 
