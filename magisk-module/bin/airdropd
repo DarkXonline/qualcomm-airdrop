@@ -48,6 +48,9 @@ discoverable_since=0
 last_rx_pid=""
 auto_off_rx_bytes=0
 NOW_SECS=0
+# Tracks whether we have broadcast ACTION_TRANSFER_PROGRESS for the current auto-mode receive.
+# Cleared when receive.log resets or terminal outcome is detected.
+last_auto_offer_key=""
 
 update_now_secs() {
   NOW_SECS=""
@@ -85,6 +88,21 @@ broadcast_state_changed() {
     -a com.th0rgal.razrairdrop.ACTION_STATE_CHANGED \
     -n com.th0rgal.razrairdrop/.AirDropBroadcastReceiver \
     -f 0x01000020 >/dev/null 2>&1 || true
+}
+
+# Broadcast transfer progress for auto-mode receiving (and done/hide states).
+# stage: transfer | done | hide
+broadcast_transfer_progress() {
+  sender="$1"
+  file="$2"
+  stage="$3"
+  am broadcast \
+    -a com.th0rgal.razrairdrop.ACTION_TRANSFER_PROGRESS \
+    -n com.th0rgal.razrairdrop/.AirDropBroadcastReceiver \
+    -f 0x01000020 \
+    --es sender "$sender" \
+    --es file   "$file" \
+    --es stage  "$stage" >/dev/null 2>&1 || true
 }
 
 is_discoverable() {
@@ -181,6 +199,7 @@ check_incoming_prompt() {
   if [ "$rx_bytes" -lt "$last_rx_bytes" ]; then
     last_rx_bytes=0
     last_prompt_key=""
+    last_auto_offer_key=""
     if [ -f "$PENDING_FILE" ]; then
       rm -f "$PENDING_FILE"
       "$CTL" status >/dev/null 2>&1 || true
@@ -215,6 +234,11 @@ check_incoming_prompt() {
   offer_header=""
   offer_files=""
   offer_count=0
+  # auto_has_prompt: set to 1 when accept?[y/N] is encountered within an offer block (ask mode)
+  auto_has_prompt=0
+  # terminal_in_offer: set to 1 when a completed/failed/declined line appeared inside an offer block
+  terminal_in_offer=0
+  terminal_line=""
 
   while IFS= read -r raw_line; do
     line="$(printf '%s' "$raw_line" | tr -d '\r')"
@@ -225,10 +249,16 @@ check_incoming_prompt() {
       offer_count=0
       in_offer=1
       prompt_active=0
+      auto_has_prompt=0
+      terminal_in_offer=0
+      terminal_line=""
     elif [ "$in_offer" = "1" ]; then
       if printf '%s\n' "$line" | grep -qiE 'accept\?[[:space:]]*\[[yn]/[yn]'; then
+        auto_has_prompt=1
         in_offer=0
       elif printf '%s\n' "$line" | grep -qiE '(delivered|declined|the request was withdrawn|timed out|transfer failed)'; then
+        terminal_in_offer=1
+        terminal_line="$line"
         in_offer=0
       else
         trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
@@ -246,6 +276,7 @@ check_incoming_prompt() {
     # Detect prompt (case-insensitive, with or without trailing newline)
     if printf '%s\n' "$line" | grep -qiE 'accept\?[[:space:]]*\[[yn]/[yn]'; then
       prompt_active=1
+      auto_has_prompt=1
       in_offer=0
     fi
 
@@ -255,39 +286,73 @@ check_incoming_prompt() {
     if printf '%s\n' "$line" | grep -qiE '(delivered|declined|the request was withdrawn|timed out|transfer failed)'; then
       prompt_active=0
       in_offer=0
+      [ -z "$terminal_line" ] && terminal_line="$line"
     fi
   done < "$tmp_tail"
   rm -f "$tmp_tail"
 
+  # Build summary string from parsed offer_header / offer_files
+  if [ -n "$offer_header" ] && [ -n "$offer_files" ]; then
+    if [ "$offer_count" -gt 2 ]; then
+      _offer_summary="$offer_header $offer_files (+$((offer_count - 2)) more)"
+    else
+      _offer_summary="$offer_header $offer_files"
+    fi
+  elif [ -n "$offer_header" ]; then
+    _offer_summary="$offer_header"
+  else
+    _offer_summary="Incoming AirDrop transfer"
+  fi
+
+  # ── Ask-mode path: prompt visible, waiting for user decision ──────────────
   if [ "$prompt_active" = "1" ]; then
     prompt_num="$(grep -ciE 'accept\?[[:space:]]*\[[yn]/[yn]' "$RX_LOG" 2>/dev/null | tr -cd '0-9')"
     [ -z "$prompt_num" ] && prompt_num=1
-    if [ -n "$offer_header" ] && [ -n "$offer_files" ]; then
-      if [ "$offer_count" -gt 2 ]; then
-        summary="$offer_header $offer_files (+$((offer_count - 2)) more)"
-      else
-        summary="$offer_header $offer_files"
-      fi
-    elif [ -n "$offer_header" ]; then
-      summary="$offer_header"
-    else
-      summary="Incoming AirDrop transfer"
-    fi
+    summary="$_offer_summary"
     prompt_key="${prompt_num}:${summary}"
     if [ "$prompt_key" != "$last_prompt_key" ]; then
       last_prompt_key="$prompt_key"
+      last_auto_offer_key=""
       printf '%s\n' "$summary" > "$PENDING_FILE"
       chmod 0644 "$PENDING_FILE" 2>/dev/null || true
       "$CTL" status >/dev/null 2>&1 || true
       echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] incoming prompt #$prompt_num: $summary"
       broadcast_incoming_request "$summary"
     fi
+
+  # ── Auto-mode path: offer block seen, no accept?[y/N], not yet terminal ──
+  elif [ -n "$offer_header" ] && [ "$auto_has_prompt" = "0" ] && [ "$terminal_in_offer" = "0" ] && [ -z "$terminal_line" ]; then
+    auto_key="$_offer_summary"
+    if [ "$auto_key" != "$last_auto_offer_key" ]; then
+      last_auto_offer_key="$auto_key"
+      last_prompt_key=""
+      # Parse sender (before "wants to send:") and first file name
+      _sender="$(printf '%s' "$offer_header" | sed 's/[[:space:]]*wants[[:space:]]*to[[:space:]]*send[[:space:]]*:.*//i; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+      [ -z "$_sender" ] && _sender="Unknown"
+      _file="$(printf '%s' "$offer_files" | sed 's/,.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+      [ -z "$_file" ] && _file="file"
+      echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] auto-mode incoming: sender='$_sender' file='$_file'"
+      broadcast_transfer_progress "$_sender" "$_file" "transfer"
+    fi
+
+  # ── Terminal outcome for a known auto-mode receive: flip island to done/hide ──
   else
+    if [ -n "$last_auto_offer_key" ] && [ -n "$terminal_line" ]; then
+      if printf '%s\n' "$terminal_line" | grep -qi 'delivered'; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] auto-mode delivered — island done"
+        broadcast_transfer_progress "" "" "done"
+      else
+        echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] auto-mode terminal (hide): $terminal_line"
+        broadcast_transfer_progress "" "" "hide"
+      fi
+      last_auto_offer_key=""
+    fi
     if [ -f "$PENDING_FILE" ]; then
       rm -f "$PENDING_FILE"
       "$CTL" status >/dev/null 2>&1 || true
       broadcast_state_changed
     fi
+    last_prompt_key=""
   fi
 }
 
@@ -336,6 +401,7 @@ dispatch_ctl_line() {
       last_rx_pid=""
       auto_off_rx_bytes=0
       last_prompt_key=""
+      last_auto_offer_key=""
       ;;
   esac
   if [ -n "$rc_file" ]; then
