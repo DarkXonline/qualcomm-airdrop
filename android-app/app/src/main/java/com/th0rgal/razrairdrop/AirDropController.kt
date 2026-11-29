@@ -9,6 +9,22 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+/** Inferred device category used to pick the right icon in the UI. */
+enum class DeviceKind { PHONE, LAPTOP, TABLET, OTHER }
+
+/** Infer [DeviceKind] from a human-readable device name or model string. */
+fun inferDeviceKind(name: String): DeviceKind {
+    val lower = name.lowercase()
+    return when {
+        lower.contains("iphone") || lower.contains("razr") || lower.contains("pixel") ||
+            lower.contains("galaxy") || lower.contains("phone") -> DeviceKind.PHONE
+        lower.contains("macbook") || lower.contains("imac") || lower.contains("mac") ||
+            lower.contains("m2air") || lower.contains("laptop") -> DeviceKind.LAPTOP
+        lower.contains("ipad") || lower.contains("tablet") -> DeviceKind.TABLET
+        else -> DeviceKind.OTHER
+    }
+}
+
 enum class ReceiveMode(val wire: String, val label: String) {
     OFF("off", "Off"),
     ASK("ask", "Ask"),
@@ -29,9 +45,22 @@ data class AirDropPeer(
     val mac: String?,
     val rssi: Int?,
     val discoveredViaAirDrop: Boolean = false,
+    val kind: DeviceKind = DeviceKind.OTHER,
 ) {
+    /** Human name first; falls back to MAC then raw id — never leads with an address when a name is known. */
     val displayTitle: String
         get() = name.ifBlank { mac ?: id }
+
+    /** Subtitle line: RSSI + MAC/status in a subtle secondary position. */
+    val displaySubtitle: String
+        get() = buildString {
+            rssi?.let { append("${it} dBm") }
+            mac?.let {
+                if (isNotEmpty()) append("  ·  ")
+                append(it)
+            }
+            if (isEmpty() && !discoveredViaAirDrop) append("AWDL only")
+        }
 }
 
 data class AirDropState(
@@ -216,32 +245,38 @@ object AirDropController {
             val rawLines = obj.optJSONArray("raw_lines") ?: JSONArray()
             val macRegex = Regex("([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
             val ipv6LinkLocalRegex = Regex("\\[?(fe80::[0-9a-fA-F:]+)(?:%[^\\]\\s:]+)?\\]?(?::\\d+)?", RegexOption.IGNORE_CASE)
+            // Noise prefixes that owly sometimes emits before or after the peer name
+            val noiseLinePrefix = Regex("^(trying AWDL peer|using fixed-channel|waiting for|no AirDrop)", RegexOption.IGNORE_CASE)
             for (i in 0 until rawLines.length()) {
                 val line = rawLines.optString(i).trim()
                 if (line.isBlank()) continue
-                if (line.startsWith("trying AWDL peer") ||
-                    line.startsWith("using fixed-channel") ||
-                    line.startsWith("waiting for") ||
-                    line.startsWith("no AirDrop")
-                ) continue
+                if (noiseLinePrefix.containsMatchIn(line)) continue
 
                 val explicitMac = macRegex.find(line)?.groupValues?.get(1)?.lowercase()
                 val ipv6Match = ipv6LinkLocalRegex.find(line)?.groupValues?.get(1)
                 val mac = explicitMac ?: ipv6Match?.let { eui64MacFromLinkLocal(it) }
-                // Typical owly browse line contains name + tab/space + [fe80::...]:port + flags
+
+                // owly browse lines: "<Name>\t[fe80::...]:port  flags=0x…"  OR
+                //                   "<Name>  <fe80::…>  flags=0x…"
+                // Strip addresses / flags; take the leading human-readable name.
                 val cleanedName = line
                     .replace(ipv6LinkLocalRegex, "")
-                    .replace(Regex("flags=0x[0-9a-fA-F]+"), "")
+                    .replace(Regex("flags=0x[0-9a-fA-F]+", RegexOption.IGNORE_CASE), "")
                     .replace(macRegex, "")
+                    // Split on first tab to isolate name in tab-separated formats
+                    .substringBefore('\t')
                     .replace(Regex("\\s+"), " ")
-                    .trim(' ', '\t', '-', '(', ')', ':')
-                val key = mac ?: cleanedName.ifBlank { line }
+                    .trim(' ', '\t', '-', '(', ')', ':', '[', ']')
+
+                val name = cleanedName.ifBlank { mac ?: line }
+                val key = mac ?: name
                 merged[key] = AirDropPeer(
                     id = key,
-                    name = cleanedName.ifBlank { mac ?: line },
+                    name = name,
                     mac = mac,
                     rssi = null,
                     discoveredViaAirDrop = true,
+                    kind = inferDeviceKind(name),
                 )
             }
 
@@ -255,9 +290,12 @@ object AirDropController {
                 val rssi = if (p.isNull("rssi")) null else p.optInt("rssi")
                 val existing = merged[mac]
                 if (existing != null) {
+                    // Prefer the AirDrop-discovered human name; enrich with RSSI from peers.txt
+                    val bestName = existing.name.ifBlank { name }
                     merged[mac] = existing.copy(
-                        name = existing.name.ifBlank { name },
+                        name = bestName,
                         rssi = rssi ?: existing.rssi,
+                        kind = inferDeviceKind(bestName),
                     )
                 } else {
                     merged[mac] = AirDropPeer(
@@ -266,6 +304,7 @@ object AirDropController {
                         mac = mac,
                         rssi = rssi,
                         discoveredViaAirDrop = false,
+                        kind = inferDeviceKind(name),
                     )
                 }
             }
@@ -393,12 +432,14 @@ object AirDropController {
                 val p = peersArr.optJSONObject(i) ?: continue
                 val mac = p.optString("mac").trim()
                 if (mac.isNotBlank()) {
+                    val name = p.optString("name").trim()
                     add(
                         AirDropPeer(
                             id = mac,
-                            name = p.optString("name").trim(),
+                            name = name,
                             mac = mac,
                             rssi = if (p.isNull("rssi")) null else p.optInt("rssi"),
+                            kind = inferDeviceKind(name),
                         )
                     )
                 }

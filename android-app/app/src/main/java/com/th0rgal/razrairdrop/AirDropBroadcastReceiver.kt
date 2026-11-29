@@ -120,6 +120,10 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
             return
         }
 
+        // Parse "sender" vs "file" from summary like "Thomas's iPhone wants to share photo.jpg"
+        // The airdropd summary is typically "<Name> wants to share <file>" or similar.
+        val (notifTitle, notifBody) = formatIncomingTitle(summary)
+
         val openIntent = PendingIntent.getActivity(
             context,
             0,
@@ -143,20 +147,54 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
 
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_qs_airdrop)
-            .setContentTitle("AirDrop Transfer Request")
-            .setContentText(summary)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentTitle(notifTitle)
+            .setContentText(notifBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(notifBody))
+            .setPriority(NotificationCompat.PRIORITY_MAX)
             .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(false)
-            .setAutoCancel(true)
+            .setAutoCancel(false)   // keep alive until user acts
             .setContentIntent(openIntent)
-            .addAction(0, "Accept", acceptIntent)
+            // Decline first (destructive), Accept second (affirmative) — mirrors Apple HIG order
             .addAction(0, "Decline", declineIntent)
+            .addAction(0, "Accept", acceptIntent)
             .build()
 
         NotificationManagerCompat.from(context).notify(NOTIF_ID, notif)
+    }
+
+    /**
+     * Parse the airdropd summary string into a heads-up title + body that mirror Apple's style:
+     *   Title: `"Thomas's iPhone" would like to share`
+     *   Body:  the file name / description, or the full summary if parsing fails
+     */
+    private fun formatIncomingTitle(summary: String): Pair<String, String> {
+        // Try to split on common airdropd patterns:
+        //  "Thomas's iPhone wants to share photo.jpg"
+        //  "photo.jpg from Thomas's iPhone"
+        //  "Incoming from Thomas's iPhone: photo.jpg"
+        val wantsTo = Regex("""^(.+?)\s+wants?\s+to\s+share\s+(.+)$""", RegexOption.IGNORE_CASE)
+        val fromColon = Regex("""^[Ii]ncoming\s+from\s+(.+?):\s+(.+)$""")
+        val fileFrom = Regex("""^(.+?)\s+from\s+(.+)$""", RegexOption.IGNORE_CASE)
+
+        wantsTo.find(summary)?.let { m ->
+            val sender = m.groupValues[1].trim()
+            val file = m.groupValues[2].trim()
+            return "\u201c$sender\u201d would like to share" to file
+        }
+        fromColon.find(summary)?.let { m ->
+            val sender = m.groupValues[1].trim()
+            val file = m.groupValues[2].trim()
+            return "\u201c$sender\u201d would like to share" to file
+        }
+        fileFrom.find(summary)?.let { m ->
+            val file = m.groupValues[1].trim()
+            val sender = m.groupValues[2].trim()
+            return "\u201c$sender\u201d would like to share" to file
+        }
+        // Fallback: treat summary as body
+        return "AirDrop Transfer Request" to summary
     }
 }

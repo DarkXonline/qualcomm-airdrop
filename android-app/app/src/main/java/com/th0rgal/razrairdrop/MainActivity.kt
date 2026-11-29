@@ -567,7 +567,12 @@ private fun AirDropSettingsScreen(
                                         modifier = Modifier.weight(1f),
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.Devices,
+                                            imageVector = when (peer.kind) {
+                                                DeviceKind.PHONE -> Icons.Rounded.Smartphone
+                                                DeviceKind.LAPTOP -> Icons.Rounded.LaptopMac
+                                                DeviceKind.TABLET -> Icons.Rounded.TabletMac
+                                                DeviceKind.OTHER -> Icons.Rounded.Devices
+                                            },
                                             contentDescription = null,
                                             tint = if (peer.discoveredViaAirDrop) palette.green else palette.fgMuted,
                                             modifier = Modifier.size(20.dp),

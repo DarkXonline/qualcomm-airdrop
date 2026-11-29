@@ -62,6 +62,12 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- Runs the actual AirDrop send in the background (user can dismiss ShareActivity immediately) -->
+        <service
+            android:name=".AirDropTransferService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
         <!-- Android 15 Quick Settings Tile -->
         <service
             android:name=".AirDropTileService"
