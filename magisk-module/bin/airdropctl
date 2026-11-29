@@ -216,9 +216,8 @@ radio_up() {
     #   Increases the bridge TX queue depth from the default 64 to 256 so
     #   bursts during the AirDrop Upload phase are not back-pressured by
     #   NETDEV_TX_BUSY too early.
-    [ -w "$PARAMS/awdl_phy" ]         && echo 3   > "$PARAMS/awdl_phy"         2>/dev/null || true
-    [ -w "$PARAMS/awdl_mcs" ]         && echo 7   > "$PARAMS/awdl_mcs"         2>/dev/null || true
-    [ -w "$PARAMS/awdl_nss" ]         && echo 1   > "$PARAMS/awdl_nss"         2>/dev/null || true
+    # Safe production tuning before awdl_enable=1 (keep default PHY/MTU=1450 for Apple/Broadcom interop).
+    [ -w "$PARAMS/awdl_phy" ]         && echo 0   > "$PARAMS/awdl_phy"         2>/dev/null || true
     [ -w "$PARAMS/awdl_amsdu" ]       && echo 1   > "$PARAMS/awdl_amsdu"       2>/dev/null || true
     [ -w "$PARAMS/awdl_tx_capacity" ] && echo 256 > "$PARAMS/awdl_tx_capacity" 2>/dev/null || true
     echo 1 > "$PARAMS/awdl_enable" || { set_error "Failed writing awdl_enable=1 (check SELinux)"; return 1; }
@@ -273,7 +272,8 @@ radio_up() {
     #           needs it.  Set conservatively to 4 MB (4194304 bytes) which
     #           is 2× the typical AirDrop Upload payload (1-2 MB) so the
     #           kernel can pipeline the entire transfer without stalling.
-    ip link set awdl0 mtu 7935 2>/dev/null || true
+    # Keep awdl0 MTU at 1450 (Apple/Broadcom AWDL standard); tune 4 MB TCP buffers.
+    ip link set awdl0 mtu 1450 2>/dev/null || true
     sysctl -w net.core.wmem_max=4194304     2>/dev/null || true
     sysctl -w net.core.rmem_max=4194304     2>/dev/null || true
     sysctl -w net.ipv4.tcp_wmem="4096 87380 4194304"  2>/dev/null || true
