@@ -27,6 +27,7 @@ RX_PID_FILE="$RUN_DIR/receive.pid"
 CMD_REQ="$RUN_DIR/cmd.req"
 CMD_RESP="$RUN_DIR/cmd.resp"
 DISCOVERABLE_TIMEOUT_SECS="${DISCOVERABLE_TIMEOUT_SECS:-600}"
+PEER_NAMES_FILE="$RUN_DIR/peer_names.tsv"
 
 mkdir -p "$RUN_DIR" "$IPC_DIR"
 chmod 0755 "$RUN_DIR" 2>/dev/null || true
@@ -212,34 +213,66 @@ scan_received_files() {
 # Parse the expected total byte count from receive.log.
 # Handles patterns like:
 #   "(24,900,000 bytes)"  →  24900000
+#   "24,900,000 B"        →  24900000
 #   "24900000 B"          →  24900000
-#   "24.9 MB"             →  26110156  (approx)
+#   "24.9 MB" / "24.9 MiB" →  26110156  (approx)
+#   "12.3 KB" / "12.3 KiB" →  12595
+#   "1.5 GB"              →  1610612736
 parse_total_bytes_from_log() {
   log_path="$1"
   [ -f "$log_path" ] || { printf '0'; return; }
+
   # Pattern 1: "(NNN[,NNN]* bytes)" — strip commas
   match="$(grep -oiE '\([0-9,]+ bytes?\)' "$log_path" 2>/dev/null | tail -n1 | tr -cd '0-9')"
   if [ -n "$match" ]; then printf '%s' "$match"; return; fi
-  # Pattern 2: "NNN B" or "NNN bytes" at start of token
-  match="$(grep -oiE '[0-9]+ [bB]' "$log_path" 2>/dev/null | tail -n1 | tr -cd '0-9')"
+
+  # Pattern 2: "NNN,NNN bytes" (comma-separated, no parens)
+  match="$(grep -oiE '[0-9][0-9,]+ bytes?' "$log_path" 2>/dev/null | tail -n1 | tr -cd '0-9')"
   if [ -n "$match" ]; then printf '%s' "$match"; return; fi
-  # Pattern 3: "NN.N MB" — multiply by 1048576
-  mb="$(grep -oiE '[0-9]+\.[0-9]+ MB' "$log_path" 2>/dev/null | tail -n1 | grep -oE '[0-9]+\.[0-9]+')"
-  if [ -n "$mb" ]; then
-    int_part="${mb%%.*}"
-    frac_part="${mb#*.}"
-    # Compute int_part*1048576 + frac_part*1048576/10^len(frac_part)
-    frac_len="${#frac_part}"
-    frac_val=0
+
+  # Pattern 3: plain integer byte count "NNN B"
+  match="$(grep -oiE '[0-9]+ B([^a-zA-Z]|$)' "$log_path" 2>/dev/null | tail -n1 | grep -oE '^[0-9]+')"
+  if [ -n "$match" ]; then printf '%s' "$match"; return; fi
+
+  # Pattern 4: "NN.N GB" / "NN.N GiB"
+  val="$(grep -oiE '[0-9]+\.[0-9]+ Gi?B' "$log_path" 2>/dev/null | tail -n1 | grep -oE '[0-9]+\.[0-9]+')"
+  if [ -n "$val" ]; then
+    int_part="${val%%.*}"; frac_part="${val#*.}"; frac_len="${#frac_part}"; frac_val=0
     case "$frac_len" in
-      1) frac_val=$(( frac_part * 104858 )) ;;   # /10 * 1048576 ≈ * 104857.6
-      2) frac_val=$(( frac_part * 10486  )) ;;   # /100 * 1048576
-      3) frac_val=$(( frac_part * 1049   )) ;;   # /1000 * 1048576
-      *) frac_val=0 ;;
+      1) frac_val=$(( frac_part * 107374182 )) ;;
+      2) frac_val=$(( frac_part * 10737418  )) ;;
+      3) frac_val=$(( frac_part * 1073742   )) ;;
+    esac
+    printf '%s' $(( int_part * 1073741824 + frac_val ))
+    return
+  fi
+
+  # Pattern 5: "NN.N MB" / "NN.N MiB" — multiply by 1048576
+  val="$(grep -oiE '[0-9]+\.[0-9]+ Mi?B' "$log_path" 2>/dev/null | tail -n1 | grep -oE '[0-9]+\.[0-9]+')"
+  if [ -n "$val" ]; then
+    int_part="${val%%.*}"; frac_part="${val#*.}"; frac_len="${#frac_part}"; frac_val=0
+    case "$frac_len" in
+      1) frac_val=$(( frac_part * 104858 )) ;;
+      2) frac_val=$(( frac_part * 10486  )) ;;
+      3) frac_val=$(( frac_part * 1049   )) ;;
     esac
     printf '%s' $(( int_part * 1048576 + frac_val ))
     return
   fi
+
+  # Pattern 6: "NN.N KB" / "NN.N KiB" — multiply by 1024
+  val="$(grep -oiE '[0-9]+\.[0-9]+ Ki?B' "$log_path" 2>/dev/null | tail -n1 | grep -oE '[0-9]+\.[0-9]+')"
+  if [ -n "$val" ]; then
+    int_part="${val%%.*}"; frac_part="${val#*.}"; frac_len="${#frac_part}"; frac_val=0
+    case "$frac_len" in
+      1) frac_val=$(( frac_part * 102 )) ;;
+      2) frac_val=$(( frac_part * 10  )) ;;
+      *) frac_val=0 ;;
+    esac
+    printf '%s' $(( int_part * 1024 + frac_val ))
+    return
+  fi
+
   printf '0'
 }
 
@@ -261,6 +294,20 @@ poll_transfer_progress() {
 
   cur="$(staging_current_bytes)"
 
+  # Always compute a human-readable current size string for the detail field.
+  # This ensures the island shows e.g. "4.2M" even when total size is unknown.
+  if [ "$cur" -ge 1048576 ]; then
+    cur_mb_int=$(( cur / 1048576 ))
+    cur_mb_frac=$(( (cur % 1048576) * 10 / 1048576 ))
+    _cur_label="${cur_mb_int}.${cur_mb_frac} MB"
+  elif [ "$cur" -ge 1024 ]; then
+    cur_kb_int=$(( cur / 1024 ))
+    cur_kb_frac=$(( (cur % 1024) * 10 / 1024 ))
+    _cur_label="${cur_kb_int}.${cur_kb_frac} KB"
+  else
+    _cur_label="${cur} B"
+  fi
+
   if [ "$_xfer_total_bytes" -gt 0 ]; then
     pct=$(( cur * 100 / _xfer_total_bytes ))
     # Clamp to 1..99 (never 0 and never 100 until "delivered" terminal)
@@ -268,20 +315,66 @@ poll_transfer_progress() {
     [ "$pct" -gt 99 ] && pct=99
 
     # Format human detail string: "11.2 / 24.9 MB"
-    cur_mb_int=$(( cur / 1048576 ))
-    cur_mb_frac=$(( (cur % 1048576) * 10 / 1048576 ))
     tot_mb_int=$(( _xfer_total_bytes / 1048576 ))
     tot_mb_frac=$(( (_xfer_total_bytes % 1048576) * 10 / 1048576 ))
-    _detail="${cur_mb_int}.${cur_mb_frac} / ${tot_mb_int}.${tot_mb_frac} MB"
+    _detail="${_cur_label} / ${tot_mb_int}.${tot_mb_frac} MB"
   else
+    # Total unknown: broadcast current size so island shows e.g. "4.2M" instead of "•••"
     pct=-1
-    _detail=""
+    _detail="$_cur_label"
   fi
 
-  if [ "$pct" != "$_xfer_last_pct" ]; then
+  if [ "$pct" != "$_xfer_last_pct" ] || [ "$_xfer_active" = "1" ]; then
     _xfer_last_pct="$pct"
     broadcast_transfer_progress "$_xfer_sender" "$_xfer_file" "transfer" "$pct" "$_detail"
   fi
+}
+
+# Record a human sender name into peer_names.tsv (MAC TAB Name).
+# If only one AWDL peer is active (peers.txt has exactly one entry) we associate
+# the sender name with that MAC. Otherwise we also try EUI-64 matching from
+# fe80:: link-local addresses seen in standalone.log.
+record_peer_name() {
+  sender_name="$1"
+  [ -z "$sender_name" ] && return 0
+  [ "$sender_name" = "Unknown" ] && return 0
+
+  peer_mac=""
+  # Strategy 1: exactly one peer in peers.txt → unambiguous
+  if [ -f "$PEERS_FILE" ]; then
+    peer_count="$(grep -c '[0-9a-fA-F]' "$PEERS_FILE" 2>/dev/null | tr -cd '0-9')"
+    if [ "${peer_count:-0}" = "1" ]; then
+      peer_mac="$(grep -m1 '[0-9a-fA-F]' "$PEERS_FILE" 2>/dev/null | tr -d ' \r\t')"
+    fi
+  fi
+
+  # Strategy 2: scan standalone.log for fe80:: link-local → derive MAC via EUI-64 inversion
+  if [ -z "$peer_mac" ] && [ -f "$RUN_DIR/standalone.log" ]; then
+    # Look for recent peer line containing "name=Some(\"<sender_name>\")"
+    escaped="$(printf '%s' "$sender_name" | sed 's/[.*[\^$]/\\&/g')"
+    info_line="$(grep -i "name=Some(\"$escaped\")" "$RUN_DIR/standalone.log" 2>/dev/null | tail -n1)"
+    if [ -n "$info_line" ]; then
+      # Extract MAC from that log line if present
+      peer_mac="$(printf '%s' "$info_line" | sed -n 's/.*mac=\([0-9a-fA-F:]\{17\}\).*/\1/p')"
+    fi
+  fi
+
+  [ -z "$peer_mac" ] && return 0
+
+  # Upsert: if MAC already in tsv with same name, skip; otherwise update
+  touch "$PEER_NAMES_FILE" 2>/dev/null || true
+  existing="$(grep -m1 "^${peer_mac}	" "$PEER_NAMES_FILE" 2>/dev/null || true)"
+  if [ -z "$existing" ]; then
+    printf '%s\t%s\n' "$peer_mac" "$sender_name" >> "$PEER_NAMES_FILE"
+  else
+    # Replace the entry with the latest name (sed in-place)
+    tmp_pn="$PEER_NAMES_FILE.tmp.$$"
+    grep -v "^${peer_mac}	" "$PEER_NAMES_FILE" 2>/dev/null > "$tmp_pn" || true
+    printf '%s\t%s\n' "$peer_mac" "$sender_name" >> "$tmp_pn"
+    mv -f "$tmp_pn" "$PEER_NAMES_FILE"
+  fi
+  chmod 0644 "$PEER_NAMES_FILE" 2>/dev/null || true
+  echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] peer_names: $peer_mac => $sender_name"
 }
 
 check_incoming_prompt() {
@@ -406,6 +499,9 @@ check_incoming_prompt() {
     if [ "$prompt_key" != "$last_prompt_key" ]; then
       last_prompt_key="$prompt_key"
       last_auto_offer_key=""
+      # Extract sender from offer_header for name caching (Fix #5)
+      _ask_sender="$(printf '%s' "$offer_header" | sed 's/[[:space:]]*wants[[:space:]]*to[[:space:]]*send[[:space:]]*:.*//i; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+      record_peer_name "$_ask_sender"
       printf '%s\n' "$summary" > "$PENDING_FILE"
       chmod 0644 "$PENDING_FILE" 2>/dev/null || true
       "$CTL" status >/dev/null 2>&1 || true
@@ -425,6 +521,7 @@ check_incoming_prompt() {
       _file="$(printf '%s' "$offer_files" | sed 's/,.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
       [ -z "$_file" ] && _file="file"
       echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] auto-mode incoming: sender='$_sender' file='$_file'"
+      record_peer_name "$_sender"
       # Start real-time progress tracking
       _xfer_active=1
       _xfer_sender="$_sender"

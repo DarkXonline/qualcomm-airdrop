@@ -24,6 +24,7 @@ STATE_FILE="$RUN_DIR/state.json"
 PENDING_FILE="$RUN_DIR/pending.txt"
 LAST_ERR_FILE="$RUN_DIR/last_error.txt"
 EPHEMERAL_FLAG="$RUN_DIR/ephemeral_radio"
+PEER_NAMES_FILE="$RUN_DIR/peer_names.tsv"
 
 KO_PATH="${KO_PATH:-$MODDIR/qca_cld3_peach_v2-awdl.ko}"
 [ -f "$KO_PATH" ] || KO_PATH="/data/local/tmp/awdl/qca_cld3_peach_v2-awdl.ko"
@@ -476,6 +477,28 @@ cmd_browse() {
     "$OWLY_BIN" browse --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" \
     > "$out_file" 2>&1 || true
 
+  # Fix #5: scan browse output for "name=Some("<Name>")" + "mac=<MAC>" entries
+  # and record them into peer_names.tsv so emit_peers_json can show human names.
+  if [ -f "$out_file" ]; then
+    while IFS= read -r bline; do
+      b_name="$(printf '%s' "$bline" | sed -n 's/.*name=Some("\([^"]*\)").*/\1/p')"
+      b_mac="$(printf '%s' "$bline" | sed -n 's/.*mac=\([0-9a-fA-F:]\{17\}\).*/\1/p')"
+      if [ -n "$b_name" ] && [ -n "$b_mac" ]; then
+        touch "$PEER_NAMES_FILE" 2>/dev/null || true
+        existing="$(grep -m1 "^${b_mac}	" "$PEER_NAMES_FILE" 2>/dev/null || true)"
+        if [ -z "$existing" ]; then
+          printf '%s\t%s\n' "$b_mac" "$b_name" >> "$PEER_NAMES_FILE"
+        else
+          tmp_pn="$PEER_NAMES_FILE.tmp.$$"
+          grep -v "^${b_mac}	" "$PEER_NAMES_FILE" > "$tmp_pn" 2>/dev/null || true
+          printf '%s\t%s\n' "$b_mac" "$b_name" >> "$tmp_pn"
+          mv -f "$tmp_pn" "$PEER_NAMES_FILE"
+        fi
+        chmod 0644 "$PEER_NAMES_FILE" 2>/dev/null || true
+      fi
+    done < "$out_file"
+  fi
+
   # Build JSON with both raw browse lines and current AWDL peers
   printf '{"ok":true,"raw_lines":['
   first=1
@@ -595,15 +618,21 @@ emit_peers_json() {
       [ -z "$mac" ] && continue
       [ "$first" = "0" ] && printf ','
       first=0
-      # Try to enrich with last seen name/rssi from standalone.log
-      info=""
-      if [ -f "$RUN_DIR/standalone.log" ]; then
-        info="$(grep "$mac" "$RUN_DIR/standalone.log" 2>/dev/null | tail -n 1)"
-      fi
+      # Fix #5: look up human name from persistent peer_names.tsv cache first
       pname=""
+      if [ -f "$PEER_NAMES_FILE" ]; then
+        pname="$(grep -m1 "^${mac}	" "$PEER_NAMES_FILE" 2>/dev/null | cut -f2)"
+      fi
+      # Fall back to last seen name from standalone.log
       rssi=""
-      if [ -n "$info" ]; then
-        pname="$(printf '%s' "$info" | sed -n 's/.*name=Some("\([^"]*\)").*/\1/p')"
+      if [ -z "$pname" ] && [ -f "$RUN_DIR/standalone.log" ]; then
+        info="$(grep "$mac" "$RUN_DIR/standalone.log" 2>/dev/null | tail -n 1)"
+        if [ -n "$info" ]; then
+          pname="$(printf '%s' "$info" | sed -n 's/.*name=Some("\([^"]*\)").*/\1/p')"
+          rssi="$(printf '%s' "$info" | sed -n 's/.*rssi=Some(\(-\?[0-9]*\)).*/\1/p')"
+        fi
+      elif [ -f "$RUN_DIR/standalone.log" ]; then
+        info="$(grep "$mac" "$RUN_DIR/standalone.log" 2>/dev/null | tail -n 1)"
         rssi="$(printf '%s' "$info" | sed -n 's/.*rssi=Some(\(-\?[0-9]*\)).*/\1/p')"
       fi
       printf '{"mac":"%s","name":"%s","rssi":%s}' \

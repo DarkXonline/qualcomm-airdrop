@@ -23,7 +23,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Option A — "Camera Ring + Split Pill" Dynamic Island for AirDrop on the Razr 60 Ultra.
+ * "Camera Ring + Split Pill" Dynamic Island for AirDrop on the Razr 60 Ultra.
  *
  * Layout (compact):
  *   [ ≋ icon | CAMERA RING | 42% ]
@@ -39,6 +39,17 @@ import kotlin.math.roundToInt
  *
  * All drawing is Canvas-based (no Compose) so it works in TYPE_APPLICATION_OVERLAY
  * without an Activity lifecycle. Animations use ValueAnimator.
+ *
+ * Fix #1: Pixel-perfect camera ring alignment using FLAG_LAYOUT_IN_SCREEN,
+ *         FLAG_LAYOUT_NO_LIMITS, LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS, params.y = 0,
+ *         and reading windowManager.currentWindowMetrics.windowInsets.displayCutout
+ *         .boundingRectTop for the exact physical cutoutRect.centerY() / height().
+ * Fix #2: Authentic Apple AirDrop icon — 3 concentric open-bottom arcs (270° sweep,
+ *         135° start, Paint.Cap.ROUND) + solid centre dot, in #0A84FF.
+ * Fix #3: Sleek Ask card — OLED black, 28 dp radius, hairline border, 38 dp badge,
+ *         ellipsized text, Canvas-drawn ✕/✓ buttons (no misaligned Unicode).
+ * Fix #4: Progress display — show "${progress}%" when 0..100, else compact MB from
+ *         detail (e.g. "4.2M"), only "•••" when both are absent.
  */
 class AirDropIslandOverlay(private val context: Context) {
 
@@ -61,17 +72,25 @@ class AirDropIslandOverlay(private val context: Context) {
 
     // ── Colours ───────────────────────────────────────────────────────────────
 
-    private val colBlack    = Color.BLACK               // pure OLED #000000
-    private val colBlu      = Color.parseColor("#0A84FF") // Apple blue
-    private val colGrn      = Color.parseColor("#30D158") // Apple green
-    private val colRed      = Color.parseColor("#FF453A") // Apple red
+    private val colBlack    = Color.parseColor("#000000")  // pure OLED
+    private val colBlu      = Color.parseColor("#0A84FF")  // Apple blue
+    private val colGrn      = Color.parseColor("#30D158")  // Apple green
+    private val colRedBg    = Color.parseColor("#FF3B30")  // Decline bg (20% alpha applied below)
+    private val colRedIcon  = Color.parseColor("#FF453A")  // Decline icon stroke
     private val colWhite    = Color.parseColor("#F5F5F7")
+    private val colMuted    = Color.parseColor("#9A9AA3")
     private val colGray     = Color.parseColor("#8E8E93")
     private val colRingBg   = Color.parseColor("#2C2C2E")
+    private val colBorder   = Color.parseColor("#26262C")
+    private val colBadgeBg  = Color.parseColor("#0F2744")  // dark blue tint for badge
 
     // ── Paints ────────────────────────────────────────────────────────────────
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = colBlack }
+
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colBorder; style = Paint.Style.STROKE; strokeWidth = dpToPx(1f)
+    }
 
     private val ringBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = colRingBg; style = Paint.Style.STROKE; strokeWidth = dpToPx(2.5f)
@@ -87,7 +106,7 @@ class AirDropIslandOverlay(private val context: Context) {
         maskFilter = BlurMaskFilter(dpToPx(6f), BlurMaskFilter.Blur.NORMAL)
     }
 
-    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = colBlu }
+    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     private val pctPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = colWhite
@@ -109,15 +128,12 @@ class AirDropIslandOverlay(private val context: Context) {
         color = colWhite; isFakeBoldText = true; textAlign = Paint.Align.LEFT
     }
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = colGray; textAlign = Paint.Align.LEFT
+        color = colMuted; textAlign = Paint.Align.LEFT
     }
-    private val btnBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val btnTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = colWhite; isFakeBoldText = true; textAlign = Paint.Align.CENTER
-    }
-    private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = colGrn; style = Paint.Style.STROKE; strokeWidth = dpToPx(2.5f)
-        strokeCap = Paint.Cap.ROUND
+    private val btnBgPaint  = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val btnIconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = dpToPx(2f); strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
 
     // ── WindowManager ─────────────────────────────────────────────────────────
@@ -129,29 +145,29 @@ class AirDropIslandOverlay(private val context: Context) {
     // ── Camera punch-hole position ────────────────────────────────────────────
 
     /**
-     * Y-centre of the camera punch-hole in screen coordinates, queried once from
-     * DisplayCutout.boundingRects. Falls back to a fixed offset if unavailable.
+     * Exact physical Y-centre and diameter of the camera punch-hole in screen pixels,
+     * read once from DisplayCutout.boundingRectTop via currentWindowMetrics.
+     * Falls back to sensible defaults for the Razr 60 Ultra if unavailable.
      */
-    private var cameraCentreY: Float = -1f
+    private var cutoutCenterY: Float = -1f
+    private var cutoutDiameter: Float = -1f
 
-    private fun queryCameraCentreY(): Float {
-        if (cameraCentreY >= 0f) return cameraCentreY
+    private fun queryCutout() {
+        if (cutoutCenterY >= 0f) return
         val insets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             wm.currentWindowMetrics.windowInsets
-        } else {
-            null
-        }
-        val cutout = insets?.displayCutout
-        val rect = cutout?.boundingRectTop
+        } else null
+        val rect = insets?.displayCutout?.boundingRectTop
         if (rect != null && !rect.isEmpty) {
-            cameraCentreY = rect.exactCenterY()
-            Log.d(TAG, "Camera punch-hole centreY=$cameraCentreY from DisplayCutout")
+            cutoutCenterY  = rect.exactCenterY()
+            cutoutDiameter = rect.height().toFloat()
+            Log.d(TAG, "Cutout: centerY=$cutoutCenterY diameter=$cutoutDiameter (from DisplayCutout)")
         } else {
-            // Razr 60 Ultra typical camera centre is ~40 px into the status bar area
-            cameraCentreY = dpToPx(20f)
-            Log.d(TAG, "DisplayCutout unavailable; using fallback cameraCentreY=$cameraCentreY")
+            // Razr 60 Ultra typical: ~44 px camera diameter, centre ~40 px from top
+            cutoutCenterY  = dpToPx(20f)
+            cutoutDiameter = dpToPx(16f)
+            Log.d(TAG, "DisplayCutout unavailable; fallback centerY=$cutoutCenterY")
         }
-        return cameraCentreY
     }
 
     // ── Animation state ───────────────────────────────────────────────────────
@@ -204,20 +220,18 @@ class AirDropIslandOverlay(private val context: Context) {
     // ── Private helpers ───────────────────────────────────────────────────────
 
     private fun attachView(data: IslandData) {
+        queryCutout()
+
         val v = IslandView(context, data)
         v.onDecline      = { handleDecline() }
         v.onAccept       = { handleAccept(v) }
         v.onToggleExpand = { v.data = v.data.copy(expanded = !v.data.expanded); v.requestLayout(); v.invalidate() }
 
-        // Position pill so its vertical centre aligns with the camera punch-hole centre.
-        // The view origin is (gravity=TOP|CENTER_HORIZONTAL) + y offset.
-        // We place y = cameraCentreY - PILL_H/2 (the pill's own height is PILL_H).
-        val camCY = queryCameraCentreY()
-        val pillHalfH = dpToPx(PILL_H_DP) / 2f
-        val yOffset = (camCY - pillHalfH).coerceAtLeast(0f).roundToInt()
-
+        // Fix #1: anchor at y=0 with FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS so the
+        // overlay window starts at the very top of the physical screen (behind the status bar).
+        // The view draws at the cutout's physical pixel position — no guessing needed.
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -227,11 +241,16 @@ class AirDropIslandOverlay(private val context: Context) {
             android.graphics.PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = yOffset
+            y = 0  // anchor at top of physical screen
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
         }
 
-        // Store the camera centre in view-local coordinates for the ring
-        v.cameraCentreYInView = camCY - yOffset
+        // The view draws ring centred at (width/2, cutoutCenterY) in screen coords
+        v.cutoutCenterYPx  = cutoutCenterY
+        v.cutoutDiameterPx = cutoutDiameter
 
         wm.addView(v, params)
         view = v
@@ -326,23 +345,27 @@ class AirDropIslandOverlay(private val context: Context) {
         var expandFraction: Float = if (data.stage == Stage.ASK) 1f else 0f
         var spinAngle: Float = 0f
 
-        /** Camera centre in this view's local coordinate space (set by attachView) */
-        var cameraCentreYInView: Float = dpToPx(PILL_H_DP) / 2f
+        /** Physical camera punch-hole centre Y and diameter in screen pixels */
+        var cutoutCenterYPx: Float  = dpToPx(20f)
+        var cutoutDiameterPx: Float = dpToPx(16f)
 
         // Touch hit-areas
         private val declineRect = RectF()
         private val acceptRect  = RectF()
 
         // Cached pill dimensions
-        private val compactH get() = dpToPx(PILL_H_DP)
-        private val expandedAskH get() = dpToPx(PILL_EXPANDED_ASK_H_DP)
+        private val compactH   get() = (cutoutCenterYPx * 2f).coerceAtLeast(dpToPx(PILL_H_DP))
+        private val compactW   get() = dpToPx(PILL_COMPACT_W_DP)
+        private val expandedAskH    get() = dpToPx(PILL_EXPANDED_ASK_H_DP)
         private val expandedTransferH get() = dpToPx(PILL_EXPANDED_TRANSFER_H_DP)
-        private val compactW get() = dpToPx(PILL_COMPACT_W_DP)
-        private val expandedMaxW get() = (resources.displayMetrics.widthPixels * 0.82f)
+        private val expandedMaxW get() = (resources.displayMetrics.widthPixels * 0.90f)
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val expH = if (data.stage == Stage.ASK) expandedAskH else expandedTransferH
-            val w = lerp(compactW, expandedMaxW, expandFraction).roundToInt()
+            val w = if (expandFraction > 0.1f)
+                lerp(compactW, expandedMaxW, expandFraction).roundToInt()
+            else
+                resources.displayMetrics.widthPixels  // compact: full width so cutout coords work
             val h = lerp(compactH, expH, expandFraction).roundToInt()
             setMeasuredDimension(w, h)
         }
@@ -350,11 +373,6 @@ class AirDropIslandOverlay(private val context: Context) {
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
-            val r = h / 2f
-
-            // Pure OLED black pill
-            bgPaint.color = colBlack
-            canvas.drawRoundRect(0f, 0f, w, h, r, r, bgPaint)
 
             if (expandFraction < 0.1f) {
                 drawCompact(canvas, w, h)
@@ -373,48 +391,55 @@ class AirDropIslandOverlay(private val context: Context) {
         // ── Compact drawing ────────────────────────────────────────────────────
 
         private fun drawCompact(canvas: Canvas, w: Float, h: Float) {
-            val cy = h / 2f
-            // Camera ring is centred on the camera punch-hole within the view
-            val camCY = cameraCentreYInView.coerceIn(h * 0.1f, h * 0.9f)
+            // The camera ring sits at the exact physical cutout centre
+            val camCY = cutoutCenterYPx.coerceIn(dpToPx(10f), h - dpToPx(10f))
             val camCX = w / 2f
 
-            val ringR = dpToPx(RING_RADIUS_DP)
+            // Fix #1: ring radius hugs the actual camera lens:
+            // radius = (cutoutDiameter / 2) + 4 dp
+            val ringR = (cutoutDiameterPx / 2f) + dpToPx(4f)
 
-            // ── Left zone: AirDrop icon (between left pill edge and camera ring) ──
-            val leftIconCX = (camCX - ringR - dpToPx(28f)).coerceAtLeast(dpToPx(28f))
+            // ── Black pill background around the ring strip ──────────────────
+            val pillTop    = camCY - ringR - dpToPx(4f)
+            val pillBottom = camCY + ringR + dpToPx(4f)
+            val pillLeft   = (camCX - ringR - dpToPx(60f)).coerceAtLeast(0f)
+            val pillRight  = (camCX + ringR + dpToPx(60f)).coerceAtMost(w)
+            val pillRad    = (pillBottom - pillTop) / 2f
+            bgPaint.color = colBlack
+            canvas.drawRoundRect(pillLeft, pillTop, pillRight, pillBottom, pillRad, pillRad, bgPaint)
+
+            // ── Left zone: AirDrop icon ──────────────────────────────────────
+            val leftIconCX = (camCX - ringR - dpToPx(28f)).coerceAtLeast(pillLeft + dpToPx(16f))
             drawAirDropIcon(canvas, leftIconCX, camCY, dpToPx(10f))
 
-            // ── Camera ring ─────────────────────────────────────────────────────
+            // ── Camera ring ─────────────────────────────────────────────────
             val oval = RectF(camCX - ringR, camCY - ringR, camCX + ringR, camCY + ringR)
-            // Track background
             canvas.drawArc(oval, 0f, 360f, false, ringBgPaint)
 
             when {
                 data.stage == Stage.DONE -> {
-                    // Solid green ring
                     ringFgPaint.color = colGrn
                     canvas.drawArc(oval, -90f, 360f, false, ringFgPaint)
                 }
-                data.progress >= 0 -> {
-                    // Determinate — Apple blue → green at 100
+                data.progress in 0..100 -> {
                     val sweep = 360f * (data.progress / 100f).coerceIn(0f, 1f)
                     val ringColor = if (data.progress >= 100) colGrn else colBlu
                     ringGlowPaint.color = ringColor
-                    ringFgPaint.color = ringColor
+                    ringFgPaint.color   = ringColor
                     canvas.drawArc(oval, -90f, sweep, false, ringGlowPaint)
                     canvas.drawArc(oval, -90f, sweep, false, ringFgPaint)
                 }
                 else -> {
                     // Indeterminate spinning arc
                     ringGlowPaint.color = colBlu
-                    ringFgPaint.color = colBlu
+                    ringFgPaint.color   = colBlu
                     canvas.drawArc(oval, spinAngle, 270f, false, ringGlowPaint)
                     canvas.drawArc(oval, spinAngle, 270f, false, ringFgPaint)
                 }
             }
 
-            // ── Right zone: percentage or checkmark ─────────────────────────────
-            val rightZoneCX = (camCX + ringR + dpToPx(28f)).coerceAtMost(w - dpToPx(16f))
+            // ── Right zone: Fix #4 — percentage, compact MB, or ••• ─────────
+            val rightZoneCX = (camCX + ringR + dpToPx(28f)).coerceAtMost(pillRight - dpToPx(8f))
             val textSize = dpToPx(13f)
             pctPaint.textSize = textSize
 
@@ -423,22 +448,33 @@ class AirDropIslandOverlay(private val context: Context) {
                     pctPaint.color = colGrn
                     canvas.drawText("✓", rightZoneCX, camCY + textSize * 0.38f, pctPaint)
                 }
-                data.progress >= 0 -> {
+                data.progress in 0..100 -> {
                     pctPaint.color = colWhite
                     canvas.drawText("${data.progress}%", rightZoneCX, camCY + textSize * 0.38f, pctPaint)
                 }
-                else -> {
-                    // Indeterminate: show •••
+                data.detail.isNotBlank() -> {
+                    // Compact MB string: take everything before "/" or " " to get e.g. "4.2M"
+                    val compactMb = data.detail
+                        .substringBefore("/").trim()
+                        .replace(Regex("\\s?MB$"), "M")
+                        .replace(Regex("\\s?MiB$"), "M")
+                        .take(6)
                     dotsPaint.textSize = textSize * 0.9f
+                    dotsPaint.color = colGray
+                    canvas.drawText(compactMb, rightZoneCX, camCY + textSize * 0.38f, dotsPaint)
+                }
+                else -> {
+                    // Truly indeterminate — no progress, no detail
+                    dotsPaint.textSize = textSize * 0.9f
+                    dotsPaint.color = colGray
                     canvas.drawText("•••", rightZoneCX, camCY + textSize * 0.38f, dotsPaint)
                 }
             }
 
-            // ── Expanded detail strip (TRANSFER expanded only) ──────────────────
+            // ── Expanded detail strip (TRANSFER expanded only) ──────────────
             if (data.stage == Stage.TRANSFER && data.expanded && data.detail.isNotBlank()) {
-                val detailY = h - dpToPx(8f)
+                val detailY = camCY + ringR + dpToPx(14f)
                 detailPaint.textSize = dpToPx(11f)
-                // Build "sender · file · detail" if detail has content
                 val line = buildString {
                     if (data.sender.isNotBlank()) { append(data.sender.take(16)); append(" · ") }
                     if (data.fileName.isNotBlank()) { append(data.fileName.take(18)); append(" · ") }
@@ -448,101 +484,136 @@ class AirDropIslandOverlay(private val context: Context) {
             }
         }
 
-        // ── Expanded ASK drawing ───────────────────────────────────────────────
+        // ── Expanded ASK drawing (Fix #3) ─────────────────────────────────────
 
         private fun drawExpanded(canvas: Canvas, w: Float, h: Float) {
             if (data.stage == Stage.ASK) drawExpandedAsk(canvas, w, h)
         }
 
         private fun drawExpandedAsk(canvas: Canvas, w: Float, h: Float) {
-            val pad = dpToPx(20f)
-            val iconR = dpToPx(16f)
-            val iconCX = pad + iconR
-            val topAreaH = h * 0.52f
+            val radius = dpToPx(28f)
 
-            // Camera ring centred in the top half
-            val camCX = w / 2f
-            val camCY = topAreaH * 0.42f
-            val ringR = dpToPx(RING_RADIUS_DP * 1.4f)
+            // Fix #3: OLED black rounded card
+            bgPaint.color = colBlack
+            canvas.drawRoundRect(0f, 0f, w, h, radius, radius, bgPaint)
 
-            // Ring background
-            val oval = RectF(camCX - ringR, camCY - ringR, camCX + ringR, camCY + ringR)
-            canvas.drawArc(oval, 0f, 360f, false, ringBgPaint)
-            // Indeterminate arc (ask = no progress yet)
-            ringFgPaint.color = colBlu
-            ringGlowPaint.color = colBlu
-            canvas.drawArc(oval, spinAngle, 270f, false, ringGlowPaint)
-            canvas.drawArc(oval, spinAngle, 270f, false, ringFgPaint)
+            // 1 dp hairline border #26262C
+            canvas.drawRoundRect(
+                dpToPx(0.5f), dpToPx(0.5f),
+                w - dpToPx(0.5f), h - dpToPx(0.5f),
+                radius, radius, borderPaint
+            )
 
-            // AirDrop icon to the left of the ring
-            val iconY = camCY
-            val lIconCX = (camCX - ringR - dpToPx(32f)).coerceAtLeast(pad + iconR)
-            drawAirDropIcon(canvas, lIconCX, iconY, dpToPx(12f))
+            val pad = dpToPx(16f)
+            val badgeR = dpToPx(19f)   // 38 dp diameter circle
 
-            // Sender name centred below ring
-            titlePaint.textSize = dpToPx(15f)
-            titlePaint.textAlign = Paint.Align.CENTER
-            canvas.drawText(data.sender.take(24), camCX, camCY + ringR + dpToPx(16f), titlePaint)
+            // Camera cutout area: generous top padding so card content starts below the lens
+            val contentTop = cutoutCenterYPx + (cutoutDiameterPx / 2f) + dpToPx(14f)
 
-            // File name centred below sender
-            bodyPaint.textSize = dpToPx(12f)
-            bodyPaint.textAlign = Paint.Align.CENTER
-            bodyPaint.color = colGray
-            canvas.drawText(data.fileName.take(32), camCX, camCY + ringR + dpToPx(32f), bodyPaint)
+            // ── Left: 38 dp blue-tinted badge with AirDrop icon ────────────
+            val badgeCX = pad + badgeR
+            val badgeCY = contentTop + badgeR
+            btnBgPaint.color = colBadgeBg
+            btnBgPaint.alpha = 255
+            canvas.drawCircle(badgeCX, badgeCY, badgeR, btnBgPaint)
+            drawAirDropIcon(canvas, badgeCX, badgeCY, dpToPx(11f))
 
-            // Reset aligns
+            // ── Centre: sender name + filename ──────────────────────────────
+            val textLeft  = badgeCX + badgeR + dpToPx(12f)
+            val btnW      = dpToPx(38f)
+            val btnSpacing = dpToPx(10f)
+            val textRight = w - pad - btnW * 2 - btnSpacing - dpToPx(4f)
+
+            titlePaint.textSize  = spToPx(14f)
             titlePaint.textAlign = Paint.Align.LEFT
+            // Ellipsize sender name to fit
+            val senderDisplay = ellipsize(data.sender, titlePaint, textRight - textLeft)
+            canvas.drawText(senderDisplay, textLeft, badgeCY - dpToPx(4f), titlePaint)
+
+            bodyPaint.textSize  = spToPx(12f)
             bodyPaint.textAlign = Paint.Align.LEFT
+            bodyPaint.color     = colMuted
+            val fileDisplay = ellipsize(data.fileName, bodyPaint, textRight - textLeft)
+            canvas.drawText(fileDisplay, textLeft, badgeCY + dpToPx(14f), bodyPaint)
 
-            // ── Buttons ────────────────────────────────────────────────────────
-            val btnY = h * 0.78f
-            val btnR = dpToPx(26f)
-            val decX = w * 0.3f
-            val accX = w * 0.7f
+            // ── Right: Decline (✕) + Accept (✓) buttons ───────────────────
+            val accX  = w - pad - btnW / 2f
+            val decX  = accX - btnSpacing - btnW
+            val btnCY = badgeCY
 
-            // Decline — round red circle with ✕
-            btnBgPaint.color = colRed
-            btnBgPaint.alpha = 230
-            canvas.drawCircle(decX, btnY, btnR, btnBgPaint)
-            btnTextPaint.textSize = dpToPx(17f)
-            canvas.drawText("✕", decX, btnY + dpToPx(6f), btnTextPaint)
-            declineRect.set(decX - btnR, btnY - btnR, decX + btnR, btnY + btnR)
+            // Decline: dark-red bg (20% opacity = 0x33), #FF453A icon stroke
+            btnBgPaint.color = colRedBg
+            btnBgPaint.alpha = 51   // 20%
+            canvas.drawCircle(decX, btnCY, btnW / 2f, btnBgPaint)
+            // Draw ✕ with two crossed lines
+            val xSize = dpToPx(7f)
+            btnIconPaint.color = colRedIcon
+            canvas.drawLine(decX - xSize, btnCY - xSize, decX + xSize, btnCY + xSize, btnIconPaint)
+            canvas.drawLine(decX + xSize, btnCY - xSize, decX - xSize, btnCY + xSize, btnIconPaint)
+            declineRect.set(decX - btnW / 2f, btnCY - btnW / 2f, decX + btnW / 2f, btnCY + btnW / 2f)
 
-            // Accept — round green/blue circle with ✓
+            // Accept: solid green, white ✓ stroke
             btnBgPaint.color = colGrn
-            btnBgPaint.alpha = 230
-            canvas.drawCircle(accX, btnY, btnR, btnBgPaint)
-            canvas.drawText("✓", accX, btnY + dpToPx(6f), btnTextPaint)
-            acceptRect.set(accX - btnR, btnY - btnR, accX + btnR, btnY + btnR)
+            btnBgPaint.alpha = 255
+            canvas.drawCircle(accX, btnCY, btnW / 2f, btnBgPaint)
+            // Draw ✓ with two line segments
+            val ckW = dpToPx(7f)
+            val ckH = dpToPx(5f)
+            btnIconPaint.color = colWhite
+            // Left leg of checkmark
+            canvas.drawLine(accX - ckW, btnCY, accX - ckW * 0.2f, btnCY + ckH, btnIconPaint)
+            // Right leg of checkmark
+            canvas.drawLine(accX - ckW * 0.2f, btnCY + ckH, accX + ckW, btnCY - ckH, btnIconPaint)
+            acceptRect.set(accX - btnW / 2f, btnCY - btnW / 2f, accX + btnW / 2f, btnCY + btnW / 2f)
         }
 
-        // ── AirDrop concentric-waves icon ──────────────────────────────────────
+        /** Simple paint-based text ellipsizer */
+        private fun ellipsize(text: String, paint: Paint, maxWidth: Float): String {
+            if (maxWidth <= 0f || paint.measureText(text) <= maxWidth) return text
+            val ellipsis = "…"
+            val ellW = paint.measureText(ellipsis)
+            var end = text.length
+            while (end > 0 && paint.measureText(text.substring(0, end)) + ellW > maxWidth) end--
+            return text.substring(0, end.coerceAtLeast(0)) + ellipsis
+        }
+
+        // ── Fix #2: Authentic Apple AirDrop icon ──────────────────────────────
+        // 3 concentric open-bottom arcs: 270° sweep starting at 135°
+        // (leaves a clean 90° V-gap at the bottom centred at 90°/270°)
+        // + solid centre dot, all in #0A84FF, Paint.Cap.ROUND
 
         private fun drawAirDropIcon(canvas: Canvas, cx: Float, cy: Float, r: Float) {
-            // Filled centre dot
-            iconPaint.style = Paint.Style.FILL
-            iconPaint.alpha = 220
-            iconPaint.color = colWhite
-            canvas.drawCircle(cx, cy, r * 0.28f, iconPaint)
+            iconPaint.color  = colBlu
+            iconPaint.alpha  = 255
 
-            // Two upward-facing concentric arcs (waves)
-            iconPaint.style = Paint.Style.STROKE
+            // ── 3 concentric arcs, open-bottom ──────────────────────────────
+            iconPaint.style     = Paint.Style.STROKE
             iconPaint.strokeCap = Paint.Cap.ROUND
-            iconPaint.color = colBlu
 
-            iconPaint.strokeWidth = r * 0.18f
-            iconPaint.alpha = 200
-            val oval1 = RectF(cx - r * 0.65f, cy - r * 0.65f, cx + r * 0.65f, cy + r * 0.65f)
-            canvas.drawArc(oval1, 210f, 120f, false, iconPaint)
+            // Arc 1 — innermost
+            iconPaint.strokeWidth = r * 0.20f
+            val r1 = r * 0.38f
+            val ov1 = RectF(cx - r1, cy - r1, cx + r1, cy + r1)
+            canvas.drawArc(ov1, 135f, 270f, false, iconPaint)
 
+            // Arc 2 — middle
+            iconPaint.strokeWidth = r * 0.17f
+            val r2 = r * 0.68f
+            val ov2 = RectF(cx - r2, cy - r2, cx + r2, cy + r2)
+            canvas.drawArc(ov2, 135f, 270f, false, iconPaint)
+
+            // Arc 3 — outermost
             iconPaint.strokeWidth = r * 0.14f
-            iconPaint.alpha = 150
-            val oval2 = RectF(cx - r, cy - r, cx + r, cy + r)
-            canvas.drawArc(oval2, 210f, 120f, false, iconPaint)
+            val r3 = r * 0.98f
+            val ov3 = RectF(cx - r3, cy - r3, cx + r3, cy + r3)
+            canvas.drawArc(ov3, 135f, 270f, false, iconPaint)
+
+            // ── Solid centre dot ─────────────────────────────────────────────
+            iconPaint.style       = Paint.Style.FILL
+            iconPaint.strokeWidth = 0f
+            canvas.drawCircle(cx, cy, r * 0.18f, iconPaint)
 
             // Reset
-            iconPaint.style = Paint.Style.FILL
-            iconPaint.strokeWidth = 0f
             iconPaint.alpha = 255
         }
 
@@ -573,12 +644,10 @@ class AirDropIslandOverlay(private val context: Context) {
     companion object {
         private const val TAG = "AirDropIsland"
 
-        // Design values in dp (Razr 60 Ultra ~440 ppi ≈ 2.75× density)
-        private const val PILL_H_DP                  = 44f   // compact height
-        private const val PILL_COMPACT_W_DP          = 160f  // compact width (left icon + ring + right label)
-        private const val PILL_EXPANDED_ASK_H_DP     = 220f
+        private const val PILL_H_DP                   = 44f
+        private const val PILL_COMPACT_W_DP           = 160f
+        private const val PILL_EXPANDED_ASK_H_DP      = 160f
         private const val PILL_EXPANDED_TRANSFER_H_DP = 76f
-        private const val RING_RADIUS_DP             = 14f   // ring radius around camera
 
         @Volatile private var sInstance: AirDropIslandOverlay? = null
         private val INSTANCE_LOCK = Any()
