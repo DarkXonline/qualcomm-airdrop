@@ -3,7 +3,8 @@
 # Safety Invariant: NEVER writes to /vendor, /vendor_dlkm, or /boot.
 set -euo pipefail
 
-SERIAL="${ADB_SERIAL:-<serial>}"
+# Set ADB_SERIAL when more than one device is attached.
+SERIAL="${ADB_SERIAL:-$(adb get-serialno)}"
 
 echo "=== [1] Device & Build Properties ==="
 adb -s "$SERIAL" shell '

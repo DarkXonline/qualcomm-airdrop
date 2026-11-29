@@ -1,14 +1,14 @@
 # Motorola Razr 60 Ultra (`leap_geuw`) Native Apple AirDrop (AWDL / `omdrop`) — Maxwell Specification
 
 ## Target Platform
-- **Device:** Motorola Razr 60 Ultra (`leap_geuw`, serial `<serial>`), Snapdragon 8 Elite (SM8750 / `sun`), Qualcomm FastConnect 7900 / WCN7851 (`peach_v2`).
+- **Device:** Motorola Razr 60 Ultra (`leap_geuw`), Snapdragon 8 Elite (SM8750 / `sun`), Qualcomm FastConnect 7900 / WCN7851 (`peach_v2`).
 - **Stock WLAN Driver:** `qca_cld3_peach_v2.ko` (`QWLAN_VERSIONSTR "5.2.1.114E"`).
 - **Matched Open-Source Tree:** `MotorolaMobilityLLC` tags `MMI-V2VL35.42-*` (Android 15, Linux `6.6.46`, `CLANG_VERSION=r510928`) / `MMI-W1VLS36H.59-*` (Android 16, Linux `6.6.118`) across:
   - `vendor-qcom-opensource-wlan-qcacld-3.0`
   - `vendor-qcom-opensource-wlan-qca-wifi-host-cmn`
   - `vendor-qcom-opensource-wlan-fw-api`
   - `kernel-msm` & `kernel-common`
-- **Live RF Oracle & Peer:** `m2air` running Apple Silicon `brcmfmac` AWDL + `omdrop`, connected via USB `adb` to `<serial>`.
+- **Live RF Oracle & Peer:** `m2air` running Apple Silicon `brcmfmac` AWDL + `omdrop`, connected via USB `adb` to the Razr.
 
 ## Safety Invariant (Non-Negotiable)
 - NEVER overwrite `/vendor/lib/modules`, `/vendor_dlkm`, or `/boot`.
@@ -26,7 +26,7 @@ Run `scripts/gate0/razr_recon.sh` + `scripts/gate0/nl80211_probe.py` on Razr whi
 ---
 
 ## Gate 1 — Out-of-Tree `qca_cld3_peach_v2.ko` Build & Round-Trip
-1. Pull stock `qca_cld3_peach_v2.ko` and `/proc/config.gz` from Razr (`<serial>`) via `adb`.
+1. Pull stock `qca_cld3_peach_v2.ko` and `/proc/config.gz` from the Razr via `adb`.
 2. Audit exact `vermagic`, `srcversion`, ELF modversion CRCs (`repos/OPAirDrop/tools/kernel/module_abi.py`), `CONFIG_CFI_CLANG`, `CONFIG_LTO_CLANG_THIN`, and `ro.build.display.id` to select the exact `MMI-*VL*` tag.
 3. Build unmodified baseline `qca_cld3_peach_v2.ko` matching exact `vermagic` and symbol CRCs.
 4. Push to `/data/local/tmp/qca_cld3_peach_v2.ko`, verify clean `rmmod` + `insmod` round-trip over `adb`, confirm `wlan0` reconnects and passes traffic cleanly.
