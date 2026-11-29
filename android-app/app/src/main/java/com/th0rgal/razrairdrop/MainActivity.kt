@@ -3,6 +3,9 @@ package com.th0rgal.razrairdrop
 import android.Manifest
 import android.app.StatusBarManager
 import android.content.ComponentName
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.graphics.drawable.Icon
@@ -82,6 +85,23 @@ class MainActivity : ComponentActivity() {
         }
         if (missingPermissions.isNotEmpty()) {
             permissionLauncher.launch(missingPermissions.toTypedArray())
+        }
+
+        // Prompt for SYSTEM_ALERT_WINDOW (overlay) if not yet granted
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(
+                this,
+                "Grant 'Display over other apps' permission for the Dynamic Island AirDrop pill",
+                Toast.LENGTH_LONG,
+            ).show()
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
         }
 
         setContent {
@@ -783,6 +803,44 @@ private fun AirDropSettingsScreen(
                     Icon(Icons.Rounded.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Reload Driver", fontSize = 13.sp)
+                }
+            }
+
+            // Dynamic Island overlay permission row
+            val hasOverlay = remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+            OrbCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Dynamic Island Overlay",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.fgStrong,
+                        )
+                        Text(
+                            text = if (hasOverlay.value) "Overlay pill enabled ✓"
+                                   else "Tap to grant 'Display over other apps'",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (hasOverlay.value) palette.green else palette.amber,
+                        )
+                    }
+                    if (!hasOverlay.value) {
+                        TextButton(onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        }) {
+                            Text("Grant", color = palette.blue)
+                        }
+                    }
                 }
             }
         }

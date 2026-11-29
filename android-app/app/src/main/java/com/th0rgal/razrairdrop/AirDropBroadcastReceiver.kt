@@ -27,6 +27,7 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
         const val ACTION_INCOMING_REQUEST = "com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST"
         const val ACTION_ACCEPT_REQUEST = "com.th0rgal.razrairdrop.ACTION_ACCEPT_REQUEST"
         const val ACTION_DECLINE_REQUEST = "com.th0rgal.razrairdrop.ACTION_DECLINE_REQUEST"
+        const val ACTION_DEMO_ISLAND = "com.th0rgal.razrairdrop.ACTION_DEMO_ISLAND"
         private const val CHANNEL_ID = "airdrop_incoming"
         private const val NOTIF_ID = 8771
     }
@@ -62,8 +63,45 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
                     ?.takeIf { it.isNotBlank() }
                     ?: "Incoming AirDrop transfer"
                 Log.i(TAG, "Incoming AirDrop request: $summary")
-                showIncomingNotification(appCtx, summary)
+                val (parsedSender, parsedFile) = formatIncomingParts(summary)
+                val island = AirDropIslandOverlay.get(appCtx)
+                if (island.hasOverlayPermission()) {
+                    island.show(
+                        AirDropIslandOverlay.IslandData(
+                            sender = parsedSender,
+                            fileName = parsedFile,
+                            stage = AirDropIslandOverlay.Stage.ASK,
+                        )
+                    )
+                } else {
+                    showIncomingNotification(appCtx, summary)
+                }
                 AirDropController.requestTileSync(appCtx)
+            }
+            ACTION_DEMO_ISLAND -> {
+                val stage = when (intent.getStringExtra("stage")?.lowercase()) {
+                    "ask"      -> AirDropIslandOverlay.Stage.ASK
+                    "transfer" -> AirDropIslandOverlay.Stage.TRANSFER
+                    "done"     -> AirDropIslandOverlay.Stage.DONE
+                    "hide"     -> AirDropIslandOverlay.Stage.HIDDEN
+                    else       -> AirDropIslandOverlay.Stage.HIDDEN
+                }
+                Log.i(TAG, "Demo island stage=$stage")
+                val island = AirDropIslandOverlay.get(appCtx)
+                if (stage == AirDropIslandOverlay.Stage.HIDDEN) {
+                    island.hide()
+                } else {
+                    island.show(
+                        AirDropIslandOverlay.IslandData(
+                            sender = "Thomas's iPhone",
+                            fileName = "photo.jpg",
+                            stage = stage,
+                            statusLine = if (stage == AirDropIslandOverlay.Stage.TRANSFER)
+                                "Receiving from Thomas's iPhone…" else "",
+                            progress = if (stage == AirDropIslandOverlay.Stage.TRANSFER) -1f else 1f,
+                        )
+                    )
+                }
             }
             ACTION_ACCEPT_REQUEST -> {
                 Log.i(TAG, "User tapped Accept on incoming AirDrop notification")
@@ -171,6 +209,14 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
      *   Body:  the file name / description, or the full summary if parsing fails
      */
     private fun formatIncomingTitle(summary: String): Pair<String, String> {
+        val (sender, file) = formatIncomingParts(summary)
+        return "\u201c$sender\u201d would like to share" to file
+    }
+
+    /**
+     * Returns (sender, fileName) for use in both notification and island overlay.
+     */
+    private fun formatIncomingParts(summary: String): Pair<String, String> {
         // Try to split on common airdropd patterns:
         //  "Thomas's iPhone wants to share photo.jpg"
         //  "photo.jpg from Thomas's iPhone"
@@ -180,21 +226,16 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
         val fileFrom = Regex("""^(.+?)\s+from\s+(.+)$""", RegexOption.IGNORE_CASE)
 
         wantsTo.find(summary)?.let { m ->
-            val sender = m.groupValues[1].trim()
-            val file = m.groupValues[2].trim()
-            return "\u201c$sender\u201d would like to share" to file
+            return m.groupValues[1].trim() to m.groupValues[2].trim()
         }
         fromColon.find(summary)?.let { m ->
-            val sender = m.groupValues[1].trim()
-            val file = m.groupValues[2].trim()
-            return "\u201c$sender\u201d would like to share" to file
+            return m.groupValues[1].trim() to m.groupValues[2].trim()
         }
         fileFrom.find(summary)?.let { m ->
-            val file = m.groupValues[1].trim()
-            val sender = m.groupValues[2].trim()
-            return "\u201c$sender\u201d would like to share" to file
+            // "file from sender"
+            return m.groupValues[2].trim() to m.groupValues[1].trim()
         }
-        // Fallback: treat summary as body
-        return "AirDrop Transfer Request" to summary
+        // Fallback
+        return "Unknown" to summary
     }
 }

@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Dynamic Island overlay pill (grant via appops set SYSTEM_ALERT_WINDOW allow) -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:allowBackup="false"
@@ -92,6 +94,8 @@
                 <action android:name="com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST" />
                 <action android:name="com.th0rgal.razrairdrop.ACTION_ACCEPT_REQUEST" />
                 <action android:name="com.th0rgal.razrairdrop.ACTION_DECLINE_REQUEST" />
+                <!-- Dynamic Island demo/test: adb shell am broadcast -a ACTION_DEMO_ISLAND -e stage ask|transfer|done|hide -->
+                <action android:name="com.th0rgal.razrairdrop.ACTION_DEMO_ISLAND" />
             </intent-filter>
         </receiver>
 

@@ -194,8 +194,32 @@ radio_up() {
   if ! is_awdl_enabled; then
     echo "$AWDL_FREQ" > "$PARAMS/awdl_freq" || { set_error "Failed writing awdl_freq"; return 1; }
     echo "$AWDL_MAC" > "$PARAMS/awdl_mac" || { set_error "Failed writing awdl_mac"; return 1; }
-    # Best-effort driver TX tuning before enabling AWDL
-    [ -w "$PARAMS/awdl_amsdu" ] && echo 1 > "$PARAMS/awdl_amsdu" 2>/dev/null || true
+    # PHY / A-MSDU / queue tuning before awdl_enable=1.
+    #
+    # awdl_phy=3 (VHT) + awdl_mcs=7 + awdl_nss=1:
+    #   Forces WCN7851 to use 20 MHz VHT MCS-7 (65 Mbps) instead of the
+    #   default OFDM 6 Mbps legacy rate.  MCS-9 (87.8 Mbps) requires a clean
+    #   RF path; MCS-7 (65 Mbps) is the highest MCS that remains reliable at
+    #   the typically short AirDrop range.  awdl_nss=2 would require both the
+    #   WCN7851 AND the m2air Broadcom chip to both ack MIMO — unsafe to force
+    #   unilaterally; keep nss=1.  Parameter is best-effort (ignored if the
+    #   driver build did not expose it).
+    #
+    # awdl_amsdu=1 (single-subframe A-MSDU wrap):
+    #   Wraps each QoS-Data MSDU with an A-MSDU sub-header so the peer's
+    #   MPDU parser can reassemble without dropping.  NOTE: the kernel
+    #   tx_amsdu counter stays 0 with amsdu=1 by design — the counter only
+    #   increments for amsdu=2 (multi-MSDU gather).  amsdu=1 is the safe
+    #   production setting; amsdu=2 requires awdl_collect_us tuning.
+    #
+    # awdl_tx_capacity=256:
+    #   Increases the bridge TX queue depth from the default 64 to 256 so
+    #   bursts during the AirDrop Upload phase are not back-pressured by
+    #   NETDEV_TX_BUSY too early.
+    [ -w "$PARAMS/awdl_phy" ]         && echo 3   > "$PARAMS/awdl_phy"         2>/dev/null || true
+    [ -w "$PARAMS/awdl_mcs" ]         && echo 7   > "$PARAMS/awdl_mcs"         2>/dev/null || true
+    [ -w "$PARAMS/awdl_nss" ]         && echo 1   > "$PARAMS/awdl_nss"         2>/dev/null || true
+    [ -w "$PARAMS/awdl_amsdu" ]       && echo 1   > "$PARAMS/awdl_amsdu"       2>/dev/null || true
     [ -w "$PARAMS/awdl_tx_capacity" ] && echo 256 > "$PARAMS/awdl_tx_capacity" 2>/dev/null || true
     echo 1 > "$PARAMS/awdl_enable" || { set_error "Failed writing awdl_enable=1 (check SELinux)"; return 1; }
   fi
@@ -238,6 +262,24 @@ radio_up() {
       set_error "owly standalone failed to bring up awdl0"
       return 1
     fi
+
+    # awdl0 TAP interface tuning (best-effort — not fatal if unsupported).
+    #
+    # MTU 7935: largest A-MSDU payload (awdl_amsdu_bytes default) so owly
+    #           does not fragment before the bridge layer does.
+    # TCP wmem/rmem: larger send/receive buffers reduce round-trips over the
+    #           ~65 ms AWDL slot cycle.  Values are per-socket maximums; the
+    #           OS will not allocate all of them unless the socket actually
+    #           needs it.  Set conservatively to 4 MB (4194304 bytes) which
+    #           is 2× the typical AirDrop Upload payload (1-2 MB) so the
+    #           kernel can pipeline the entire transfer without stalling.
+    ip link set awdl0 mtu 7935 2>/dev/null || true
+    sysctl -w net.core.wmem_max=4194304     2>/dev/null || true
+    sysctl -w net.core.rmem_max=4194304     2>/dev/null || true
+    sysctl -w net.ipv4.tcp_wmem="4096 87380 4194304"  2>/dev/null || true
+    sysctl -w net.ipv4.tcp_rmem="4096 87380 4194304"  2>/dev/null || true
+    # Disable Nagle on the loopback path owly uses for HTTPS; not harmful.
+    sysctl -w net.ipv4.tcp_low_latency=1    2>/dev/null || true
   fi
   clear_error
   return 0
