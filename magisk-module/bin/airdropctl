@@ -169,6 +169,16 @@ cmd_load() {
   echo "Loaded $KO_PATH in RAM (stock /vendor untouched)"
 }
 
+setup_port8770_redirect() {
+  # Apple iOS AirDrop sends /Discover to hardcoded port 8770; owly receive listens on 8771.
+  ip6tables -t nat -C PREROUTING -i awdl0 -p tcp --dport 8770 -j REDIRECT --to-ports 8771 2>/dev/null || \
+    ip6tables -t nat -A PREROUTING -i awdl0 -p tcp --dport 8770 -j REDIRECT --to-ports 8771 2>/dev/null || true
+}
+
+cleanup_port8770_redirect() {
+  ip6tables -t nat -D PREROUTING -i awdl0 -p tcp --dport 8770 -j REDIRECT --to-ports 8771 2>/dev/null || true
+}
+
 radio_up() {
   normalize_channel
 
@@ -197,6 +207,8 @@ radio_up() {
     [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
   done
   [ -w /sys/class/net/awdlmon0/queues/tx-0/xps_cpus ] && echo ff > /sys/class/net/awdlmon0/queues/tx-0/xps_cpus 2>/dev/null || true
+
+  setup_port8770_redirect
 
   if ! read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
     if [ ! -x "$OWLY_BIN" ]; then
@@ -298,6 +310,7 @@ cmd_start() {
 
 cmd_stop() {
   rm -f "$EPHEMERAL_FLAG"
+  cleanup_port8770_redirect
   stop_receiver
   stop_pidfile "$RUN_DIR/standalone.pid"
   if is_driver_loaded && is_awdl_enabled; then
