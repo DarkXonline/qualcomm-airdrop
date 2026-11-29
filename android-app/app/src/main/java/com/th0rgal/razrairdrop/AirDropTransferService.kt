@@ -130,8 +130,8 @@ class AirDropTransferService : Service() {
                 AirDropIslandOverlay.IslandData(
                     sender = displayName,
                     stage = AirDropIslandOverlay.Stage.TRANSFER,
-                    statusLine = "Sending to $displayName\u2026",
-                    progress = -1f,
+                    detail = "Sending to $displayName\u2026",
+                    progress = -1,
                 )
             )
         }
@@ -154,8 +154,8 @@ class AirDropTransferService : Service() {
                         AirDropIslandOverlay.IslandData(
                             sender = displayName,
                             stage = AirDropIslandOverlay.Stage.DONE,
-                            statusLine = "Sent to $displayName",
-                            progress = 1f,
+                            detail = "Sent to $displayName",
+                            progress = 100,
                         )
                     )
                 } else {

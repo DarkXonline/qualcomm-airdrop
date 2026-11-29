@@ -2,10 +2,12 @@ package com.th0rgal.razrairdrop
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -14,22 +16,29 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import androidx.core.animation.addListener
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Apple Dynamic Island–style overlay pill for AirDrop, centered at the top of the screen
- * around the Razr 60 Ultra's front camera punch-hole.
+ * Option A — "Camera Ring + Split Pill" Dynamic Island for AirDrop on the Razr 60 Ultra.
+ *
+ * Layout (compact):
+ *   [ ≋ icon | CAMERA RING | 42% ]
+ *                   ↑
+ *         circular progress ring drawn
+ *         around the actual camera punch-hole
  *
  * States:
- *  - ASK     : expanded pill — sender name, filename, Decline/Accept buttons
- *  - TRANSFER: compact pill — AirDrop icon + indeterminate/progress ring, expandable status line
- *  - DONE    : compact pill — green checkmark, auto-dismisses after 2.5 s
- *  - HIDDEN  : overlay removed from WindowManager
+ *  HIDDEN   — overlay removed
+ *  ASK      — expanded card: sender + filename + ✕ Decline / ✓ Accept buttons
+ *  TRANSFER — compact pill with camera ring + left icon + right percentage
+ *  DONE     — camera ring goes solid green, percentage becomes ✓; auto-dismisses 2.5 s
  *
- * All drawing is Canvas-based to avoid an additional Compose dependency inside a system
- * overlay window (which would require its own lifecycle). Animations use ValueAnimator.
+ * All drawing is Canvas-based (no Compose) so it works in TYPE_APPLICATION_OVERLAY
+ * without an Activity lifecycle. Animations use ValueAnimator.
  */
 class AirDropIslandOverlay(private val context: Context) {
 
@@ -37,53 +46,78 @@ class AirDropIslandOverlay(private val context: Context) {
 
     enum class Stage { HIDDEN, ASK, TRANSFER, DONE }
 
+    /**
+     * @param progress  0..100 integer percent, or -1 for indeterminate
+     * @param detail    human-readable detail string, e.g. "11.2 / 24.9 MB"
+     */
     data class IslandData(
         val sender: String = "",
         val fileName: String = "",
         val stage: Stage = Stage.HIDDEN,
-        val statusLine: String = "",   // e.g. "Sending to MacBook Air…"
-        val progress: Float = -1f,     // 0..1  or -1 for indeterminate
+        val detail: String = "",       // e.g. "11.2 / 24.9 MB"
+        val progress: Int = -1,        // 0..100 or -1 for indeterminate
         var expanded: Boolean = false, // compact/expanded toggle for TRANSFER
     )
 
     // ── Colours ───────────────────────────────────────────────────────────────
 
-    private val obsidian   = Color.parseColor("#0B0B0F")
-    private val borderClr  = Color.parseColor("#2A2A32")
-    private val appleBlu   = Color.parseColor("#0A84FF")
-    private val appleGrn   = Color.parseColor("#30D158")
-    private val appleRed   = Color.parseColor("#FF453A")
-    private val textWhite  = Color.parseColor("#F5F5F7")
-    private val textGray   = Color.parseColor("#8E8E93")
+    private val colBlack    = Color.BLACK               // pure OLED #000000
+    private val colBlu      = Color.parseColor("#0A84FF") // Apple blue
+    private val colGrn      = Color.parseColor("#30D158") // Apple green
+    private val colRed      = Color.parseColor("#FF453A") // Apple red
+    private val colWhite    = Color.parseColor("#F5F5F7")
+    private val colGray     = Color.parseColor("#8E8E93")
+    private val colRingBg   = Color.parseColor("#2C2C2E")
 
     // ── Paints ────────────────────────────────────────────────────────────────
 
-    private val bgPaint     = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = obsidian }
-    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = borderClr; style = Paint.Style.STROKE; strokeWidth = 1.5f
-    }
-    private val titlePaint  = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = textWhite; textSize = 44f; isFakeBoldText = true
-    }
-    private val bodyPaint   = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = textGray; textSize = 36f
-    }
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = colBlack }
+
     private val ringBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#3A3A3C"); style = Paint.Style.STROKE; strokeWidth = 8f
+        color = colRingBg; style = Paint.Style.STROKE; strokeWidth = dpToPx(2.5f)
+        strokeCap = Paint.Cap.ROUND
     }
     private val ringFgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = appleBlu; style = Paint.Style.STROKE; strokeWidth = 8f
+        color = colBlu; style = Paint.Style.STROKE; strokeWidth = dpToPx(2.5f)
         strokeCap = Paint.Cap.ROUND
     }
-    private val checkPaint  = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = appleGrn; style = Paint.Style.STROKE; strokeWidth = 8f
+    private val ringGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colBlu; style = Paint.Style.STROKE; strokeWidth = dpToPx(5f)
         strokeCap = Paint.Cap.ROUND
+        maskFilter = BlurMaskFilter(dpToPx(6f), BlurMaskFilter.Blur.NORMAL)
     }
-    private val iconPaint   = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = appleBlu }
-    private val declinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = appleRed }
-    private val acceptPaint  = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = appleGrn }
+
+    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = colBlu }
+
+    private val pctPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colWhite
+        textAlign = Paint.Align.CENTER
+        typeface = android.graphics.Typeface.MONOSPACE
+        isFakeBoldText = true
+    }
+    private val dotsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colGray
+        textAlign = Paint.Align.CENTER
+        typeface = android.graphics.Typeface.MONOSPACE
+    }
+    private val detailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colGray; textSize = spToPx(11f); textAlign = Paint.Align.CENTER
+    }
+
+    // ASK expanded paints
+    private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colWhite; isFakeBoldText = true; textAlign = Paint.Align.LEFT
+    }
+    private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colGray; textAlign = Paint.Align.LEFT
+    }
+    private val btnBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val btnTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = textWhite; textSize = 44f; isFakeBoldText = true; textAlign = Paint.Align.CENTER
+        color = colWhite; isFakeBoldText = true; textAlign = Paint.Align.CENTER
+    }
+    private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colGrn; style = Paint.Style.STROKE; strokeWidth = dpToPx(2.5f)
+        strokeCap = Paint.Cap.ROUND
     }
 
     // ── WindowManager ─────────────────────────────────────────────────────────
@@ -92,11 +126,40 @@ class AirDropIslandOverlay(private val context: Context) {
     private val handler = Handler(Looper.getMainLooper())
     private var view: IslandView? = null
 
-    // ── Animation ─────────────────────────────────────────────────────────────
+    // ── Camera punch-hole position ────────────────────────────────────────────
 
-    /** 0f = compact  1f = fully expanded */
+    /**
+     * Y-centre of the camera punch-hole in screen coordinates, queried once from
+     * DisplayCutout.boundingRects. Falls back to a fixed offset if unavailable.
+     */
+    private var cameraCentreY: Float = -1f
+
+    private fun queryCameraCentreY(): Float {
+        if (cameraCentreY >= 0f) return cameraCentreY
+        val insets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            wm.currentWindowMetrics.windowInsets
+        } else {
+            null
+        }
+        val cutout = insets?.displayCutout
+        val rect = cutout?.boundingRectTop
+        if (rect != null && !rect.isEmpty) {
+            cameraCentreY = rect.exactCenterY()
+            Log.d(TAG, "Camera punch-hole centreY=$cameraCentreY from DisplayCutout")
+        } else {
+            // Razr 60 Ultra typical camera centre is ~40 px into the status bar area
+            cameraCentreY = dpToPx(20f)
+            Log.d(TAG, "DisplayCutout unavailable; using fallback cameraCentreY=$cameraCentreY")
+        }
+        return cameraCentreY
+    }
+
+    // ── Animation state ───────────────────────────────────────────────────────
+
+    /** 0 = compact, 1 = fully expanded */
     private var expandFraction = 0f
-    private var ringAngle = 0f   // indeterminate sweep start angle (degrees)
+    /** indeterminate arc start angle */
+    private var spinAngle = 0f
     private var spinAnimator: ValueAnimator? = null
     private var dismissRunnable: Runnable? = null
 
@@ -121,7 +184,7 @@ class AirDropIslandOverlay(private val context: Context) {
             }
 
             when (data.stage) {
-                Stage.TRANSFER -> startSpinning()
+                Stage.TRANSFER -> if (data.progress < 0) startSpinning() else stopSpinning()
                 Stage.DONE     -> { stopSpinning(); scheduleDismiss(2500) }
                 else           -> { stopSpinning(); cancelDismiss() }
             }
@@ -136,16 +199,22 @@ class AirDropIslandOverlay(private val context: Context) {
         }
     }
 
-    fun hasOverlayPermission(): Boolean =
-        Settings.canDrawOverlays(context)
+    fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(context)
 
     // ── Private helpers ───────────────────────────────────────────────────────
 
     private fun attachView(data: IslandData) {
         val v = IslandView(context, data)
-        v.onDecline = { handleDecline() }
-        v.onAccept  = { handleAccept(v) }
-        v.onToggleExpand = { v.data = v.data.copy(expanded = !v.data.expanded); v.invalidate() }
+        v.onDecline      = { handleDecline() }
+        v.onAccept       = { handleAccept(v) }
+        v.onToggleExpand = { v.data = v.data.copy(expanded = !v.data.expanded); v.requestLayout(); v.invalidate() }
+
+        // Position pill so its vertical centre aligns with the camera punch-hole centre.
+        // The view origin is (gravity=TOP|CENTER_HORIZONTAL) + y offset.
+        // We place y = cameraCentreY - PILL_H/2 (the pill's own height is PILL_H).
+        val camCY = queryCameraCentreY()
+        val pillHalfH = dpToPx(PILL_H_DP) / 2f
+        val yOffset = (camCY - pillHalfH).coerceAtLeast(0f).roundToInt()
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -158,8 +227,11 @@ class AirDropIslandOverlay(private val context: Context) {
             android.graphics.PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = STATUS_BAR_OFFSET_PX
+            y = yOffset
         }
+
+        // Store the camera centre in view-local coordinates for the ring
+        v.cameraCentreYInView = camCY - yOffset
 
         wm.addView(v, params)
         view = v
@@ -175,10 +247,11 @@ class AirDropIslandOverlay(private val context: Context) {
     private fun animateExpand(from: Float, to: Float) {
         ValueAnimator.ofFloat(from, to).apply {
             duration = 380
-            interpolator = OvershootInterpolator(1.6f)
+            interpolator = if (to > from) OvershootInterpolator(1.6f) else DecelerateInterpolator()
             addUpdateListener { a ->
                 expandFraction = a.animatedValue as Float
                 view?.expandFraction = expandFraction
+                view?.requestLayout()
                 view?.invalidate()
             }
         }.start()
@@ -190,8 +263,8 @@ class AirDropIslandOverlay(private val context: Context) {
             duration = 1200
             repeatCount = ValueAnimator.INFINITE
             addUpdateListener { a ->
-                ringAngle = a.animatedValue as Float
-                view?.ringAngle = ringAngle
+                spinAngle = a.animatedValue as Float
+                view?.spinAngle = spinAngle
                 view?.invalidate()
             }
         }
@@ -223,17 +296,24 @@ class AirDropIslandOverlay(private val context: Context) {
     }
 
     private fun handleAccept(v: IslandView) {
-        // Immediately collapse to compact transfer pill
-        val transferData = v.data.copy(stage = Stage.TRANSFER, expanded = false, statusLine = "Receiving…")
+        // Collapse immediately into compact transfer pill (progress = -1 = indeterminate)
+        val transferData = v.data.copy(stage = Stage.TRANSFER, expanded = false, detail = "Receiving…", progress = -1)
         v.data = transferData
         animateExpand(from = expandFraction, to = 0f)
         startSpinning()
-
         context.sendBroadcast(
             android.content.Intent(AirDropBroadcastReceiver.ACTION_ACCEPT_REQUEST)
                 .setPackage(context.packageName)
         )
     }
+
+    // ── dp / sp helpers ───────────────────────────────────────────────────────
+
+    private fun dpToPx(dp: Float): Float =
+        dp * context.resources.displayMetrics.density
+
+    private fun spToPx(sp: Float): Float =
+        sp * context.resources.displayMetrics.density * context.resources.configuration.fontScale
 
     // ── Inner View ────────────────────────────────────────────────────────────
 
@@ -244,23 +324,26 @@ class AirDropIslandOverlay(private val context: Context) {
         var onToggleExpand: () -> Unit = {}
 
         var expandFraction: Float = if (data.stage == Stage.ASK) 1f else 0f
-        var ringAngle: Float = 0f
+        var spinAngle: Float = 0f
 
-        // Touch areas in view coordinates
+        /** Camera centre in this view's local coordinate space (set by attachView) */
+        var cameraCentreYInView: Float = dpToPx(PILL_H_DP) / 2f
+
+        // Touch hit-areas
         private val declineRect = RectF()
         private val acceptRect  = RectF()
 
+        // Cached pill dimensions
+        private val compactH get() = dpToPx(PILL_H_DP)
+        private val expandedAskH get() = dpToPx(PILL_EXPANDED_ASK_H_DP)
+        private val expandedTransferH get() = dpToPx(PILL_EXPANDED_TRANSFER_H_DP)
+        private val compactW get() = dpToPx(PILL_COMPACT_W_DP)
+        private val expandedMaxW get() = (resources.displayMetrics.widthPixels * 0.82f)
+
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val screenW = resources.displayMetrics.widthPixels
-            val compactW = PILL_COMPACT_W
-            val expandedW = (screenW * 0.78f).toInt().coerceAtMost(PILL_EXPANDED_MAX_W)
-            val w = lerp(compactW.toFloat(), expandedW.toFloat(), expandFraction).toInt()
-
-            val compactH = PILL_H
-            val expandedH = if (data.stage == Stage.ASK) PILL_EXPANDED_ASK_H
-                            else PILL_EXPANDED_TRANSFER_H
-            val h = lerp(compactH.toFloat(), expandedH.toFloat(), expandFraction).toInt()
-
+            val expH = if (data.stage == Stage.ASK) expandedAskH else expandedTransferH
+            val w = lerp(compactW, expandedMaxW, expandFraction).roundToInt()
+            val h = lerp(compactH, expH, expandFraction).roundToInt()
             setMeasuredDimension(w, h)
         }
 
@@ -269,123 +352,201 @@ class AirDropIslandOverlay(private val context: Context) {
             val h = height.toFloat()
             val r = h / 2f
 
-            // Pill background
+            // Pure OLED black pill
+            bgPaint.color = colBlack
             canvas.drawRoundRect(0f, 0f, w, h, r, r, bgPaint)
-            canvas.drawRoundRect(0.75f, 0.75f, w - 0.75f, h - 0.75f, r - 0.75f, r - 0.75f, borderPaint)
 
             if (expandFraction < 0.1f) {
                 drawCompact(canvas, w, h)
+            } else if (expandFraction >= 0.9f) {
+                drawExpanded(canvas, w, h)
             } else {
-                val alpha = ((expandFraction - 0.1f) / 0.9f).coerceIn(0f, 1f)
+                // Cross-fade
                 drawCompact(canvas, w, h)
+                val alpha = ((expandFraction - 0.1f) / 0.8f).coerceIn(0f, 1f)
                 val saved = canvas.saveLayerAlpha(0f, 0f, w, h, (alpha * 255).toInt())
                 drawExpanded(canvas, w, h)
                 canvas.restoreToCount(saved)
             }
         }
 
+        // ── Compact drawing ────────────────────────────────────────────────────
+
         private fun drawCompact(canvas: Canvas, w: Float, h: Float) {
-            val cx = w / 2f
             val cy = h / 2f
-            val iconR = h * 0.28f
+            // Camera ring is centred on the camera punch-hole within the view
+            val camCY = cameraCentreYInView.coerceIn(h * 0.1f, h * 0.9f)
+            val camCX = w / 2f
 
-            when (data.stage) {
-                Stage.DONE -> {
-                    // Green checkmark ring
-                    val ringR = h * 0.3f
-                    val oval = RectF(cx - ringR, cy - ringR, cx + ringR, cy + ringR)
-                    ringFgPaint.color = appleGrn
+            val ringR = dpToPx(RING_RADIUS_DP)
+
+            // ── Left zone: AirDrop icon (between left pill edge and camera ring) ──
+            val leftIconCX = (camCX - ringR - dpToPx(28f)).coerceAtLeast(dpToPx(28f))
+            drawAirDropIcon(canvas, leftIconCX, camCY, dpToPx(10f))
+
+            // ── Camera ring ─────────────────────────────────────────────────────
+            val oval = RectF(camCX - ringR, camCY - ringR, camCX + ringR, camCY + ringR)
+            // Track background
+            canvas.drawArc(oval, 0f, 360f, false, ringBgPaint)
+
+            when {
+                data.stage == Stage.DONE -> {
+                    // Solid green ring
+                    ringFgPaint.color = colGrn
                     canvas.drawArc(oval, -90f, 360f, false, ringFgPaint)
-                    // Draw ✓ glyph
-                    checkPaint.color = appleGrn
-                    val s = ringR * 0.5f
-                    canvas.drawLine(cx - s, cy, cx - s * 0.2f, cy + s * 0.7f, checkPaint)
-                    canvas.drawLine(cx - s * 0.2f, cy + s * 0.7f, cx + s * 0.9f, cy - s * 0.6f, checkPaint)
                 }
-                Stage.TRANSFER, Stage.ASK -> {
-                    // AirDrop icon (simple radiating arc icon)
-                    drawAirDropIcon(canvas, cx - iconR * 2.2f, cy, iconR)
-
-                    // Progress ring on the right of the pill
-                    val ringCx = cx + iconR * 2.2f
-                    val ringR2 = h * 0.28f
-                    val oval = RectF(ringCx - ringR2, cy - ringR2, ringCx + ringR2, cy + ringR2)
-                    canvas.drawArc(oval, 0f, 360f, false, ringBgPaint)
-                    if (data.progress >= 0f) {
-                        ringFgPaint.color = appleBlu
-                        canvas.drawArc(oval, -90f, 360f * data.progress, false, ringFgPaint)
-                    } else {
-                        // indeterminate spin
-                        ringFgPaint.color = appleBlu
-                        canvas.drawArc(oval, ringAngle, 270f, false, ringFgPaint)
-                    }
+                data.progress >= 0 -> {
+                    // Determinate — Apple blue → green at 100
+                    val sweep = 360f * (data.progress / 100f).coerceIn(0f, 1f)
+                    val ringColor = if (data.progress >= 100) colGrn else colBlu
+                    ringGlowPaint.color = ringColor
+                    ringFgPaint.color = ringColor
+                    canvas.drawArc(oval, -90f, sweep, false, ringGlowPaint)
+                    canvas.drawArc(oval, -90f, sweep, false, ringFgPaint)
                 }
-                else -> {}
+                else -> {
+                    // Indeterminate spinning arc
+                    ringGlowPaint.color = colBlu
+                    ringFgPaint.color = colBlu
+                    canvas.drawArc(oval, spinAngle, 270f, false, ringGlowPaint)
+                    canvas.drawArc(oval, spinAngle, 270f, false, ringFgPaint)
+                }
             }
 
-            // Expanded status line below (TRANSFER expanded)
-            if (data.stage == Stage.TRANSFER && data.expanded && data.statusLine.isNotBlank()) {
-                bodyPaint.textAlign = Paint.Align.CENTER
-                canvas.drawText(data.statusLine, w / 2f, h - 20f, bodyPaint)
-                bodyPaint.textAlign = Paint.Align.LEFT
+            // ── Right zone: percentage or checkmark ─────────────────────────────
+            val rightZoneCX = (camCX + ringR + dpToPx(28f)).coerceAtMost(w - dpToPx(16f))
+            val textSize = dpToPx(13f)
+            pctPaint.textSize = textSize
+
+            when {
+                data.stage == Stage.DONE -> {
+                    pctPaint.color = colGrn
+                    canvas.drawText("✓", rightZoneCX, camCY + textSize * 0.38f, pctPaint)
+                }
+                data.progress >= 0 -> {
+                    pctPaint.color = colWhite
+                    canvas.drawText("${data.progress}%", rightZoneCX, camCY + textSize * 0.38f, pctPaint)
+                }
+                else -> {
+                    // Indeterminate: show •••
+                    dotsPaint.textSize = textSize * 0.9f
+                    canvas.drawText("•••", rightZoneCX, camCY + textSize * 0.38f, dotsPaint)
+                }
+            }
+
+            // ── Expanded detail strip (TRANSFER expanded only) ──────────────────
+            if (data.stage == Stage.TRANSFER && data.expanded && data.detail.isNotBlank()) {
+                val detailY = h - dpToPx(8f)
+                detailPaint.textSize = dpToPx(11f)
+                // Build "sender · file · detail" if detail has content
+                val line = buildString {
+                    if (data.sender.isNotBlank()) { append(data.sender.take(16)); append(" · ") }
+                    if (data.fileName.isNotBlank()) { append(data.fileName.take(18)); append(" · ") }
+                    append(data.detail)
+                }
+                canvas.drawText(line, w / 2f, detailY, detailPaint)
             }
         }
+
+        // ── Expanded ASK drawing ───────────────────────────────────────────────
 
         private fun drawExpanded(canvas: Canvas, w: Float, h: Float) {
             if (data.stage == Stage.ASK) drawExpandedAsk(canvas, w, h)
         }
 
         private fun drawExpandedAsk(canvas: Canvas, w: Float, h: Float) {
-            val pad = 56f
-            val iconR = 42f
-            val cx = pad + iconR
+            val pad = dpToPx(20f)
+            val iconR = dpToPx(16f)
+            val iconCX = pad + iconR
+            val topAreaH = h * 0.52f
 
-            // AirDrop icon (larger)
-            drawAirDropIcon(canvas, cx, h * 0.38f, iconR)
+            // Camera ring centred in the top half
+            val camCX = w / 2f
+            val camCY = topAreaH * 0.42f
+            val ringR = dpToPx(RING_RADIUS_DP * 1.4f)
 
-            // Sender name
-            titlePaint.textSize = 44f
-            canvas.drawText(data.sender.take(22), cx + iconR + 28f, h * 0.33f, titlePaint)
+            // Ring background
+            val oval = RectF(camCX - ringR, camCY - ringR, camCX + ringR, camCY + ringR)
+            canvas.drawArc(oval, 0f, 360f, false, ringBgPaint)
+            // Indeterminate arc (ask = no progress yet)
+            ringFgPaint.color = colBlu
+            ringGlowPaint.color = colBlu
+            canvas.drawArc(oval, spinAngle, 270f, false, ringGlowPaint)
+            canvas.drawArc(oval, spinAngle, 270f, false, ringFgPaint)
 
-            // File name
-            bodyPaint.textSize = 36f
+            // AirDrop icon to the left of the ring
+            val iconY = camCY
+            val lIconCX = (camCX - ringR - dpToPx(32f)).coerceAtLeast(pad + iconR)
+            drawAirDropIcon(canvas, lIconCX, iconY, dpToPx(12f))
+
+            // Sender name centred below ring
+            titlePaint.textSize = dpToPx(15f)
+            titlePaint.textAlign = Paint.Align.CENTER
+            canvas.drawText(data.sender.take(24), camCX, camCY + ringR + dpToPx(16f), titlePaint)
+
+            // File name centred below sender
+            bodyPaint.textSize = dpToPx(12f)
+            bodyPaint.textAlign = Paint.Align.CENTER
+            bodyPaint.color = colGray
+            canvas.drawText(data.fileName.take(32), camCX, camCY + ringR + dpToPx(32f), bodyPaint)
+
+            // Reset aligns
+            titlePaint.textAlign = Paint.Align.LEFT
             bodyPaint.textAlign = Paint.Align.LEFT
-            val fileText = data.fileName.take(28)
-            canvas.drawText(fileText, cx + iconR + 28f, h * 0.33f + 54f, bodyPaint)
 
-            // Decline button (red circle, left)
-            val btnY = h * 0.72f
-            val btnR = 72f
+            // ── Buttons ────────────────────────────────────────────────────────
+            val btnY = h * 0.78f
+            val btnR = dpToPx(26f)
             val decX = w * 0.3f
             val accX = w * 0.7f
 
-            declinePaint.alpha = 220
-            canvas.drawCircle(decX, btnY, btnR, declinePaint)
-            btnTextPaint.textSize = 44f
-            canvas.drawText("✕", decX, btnY + 16f, btnTextPaint)
+            // Decline — round red circle with ✕
+            btnBgPaint.color = colRed
+            btnBgPaint.alpha = 230
+            canvas.drawCircle(decX, btnY, btnR, btnBgPaint)
+            btnTextPaint.textSize = dpToPx(17f)
+            canvas.drawText("✕", decX, btnY + dpToPx(6f), btnTextPaint)
             declineRect.set(decX - btnR, btnY - btnR, decX + btnR, btnY + btnR)
 
-            acceptPaint.alpha = 220
-            canvas.drawCircle(accX, btnY, btnR, acceptPaint)
-            canvas.drawText("✓", accX, btnY + 16f, btnTextPaint)
+            // Accept — round green/blue circle with ✓
+            btnBgPaint.color = colGrn
+            btnBgPaint.alpha = 230
+            canvas.drawCircle(accX, btnY, btnR, btnBgPaint)
+            canvas.drawText("✓", accX, btnY + dpToPx(6f), btnTextPaint)
             acceptRect.set(accX - btnR, btnY - btnR, accX + btnR, btnY + btnR)
         }
 
+        // ── AirDrop concentric-waves icon ──────────────────────────────────────
+
         private fun drawAirDropIcon(canvas: Canvas, cx: Float, cy: Float, r: Float) {
-            // Simplified AirDrop: filled center circle + 2 radiating arcs
+            // Filled centre dot
+            iconPaint.style = Paint.Style.FILL
             iconPaint.alpha = 220
-            canvas.drawCircle(cx, cy, r * 0.38f, iconPaint)
-            val stroke = r * 0.22f
+            iconPaint.color = colWhite
+            canvas.drawCircle(cx, cy, r * 0.28f, iconPaint)
+
+            // Two upward-facing concentric arcs (waves)
             iconPaint.style = Paint.Style.STROKE
-            iconPaint.strokeWidth = stroke
             iconPaint.strokeCap = Paint.Cap.ROUND
-            val oval1 = RectF(cx - r * 0.72f, cy - r * 0.72f, cx + r * 0.72f, cy + r * 0.72f)
+            iconPaint.color = colBlu
+
+            iconPaint.strokeWidth = r * 0.18f
+            iconPaint.alpha = 200
+            val oval1 = RectF(cx - r * 0.65f, cy - r * 0.65f, cx + r * 0.65f, cy + r * 0.65f)
             canvas.drawArc(oval1, 210f, 120f, false, iconPaint)
+
+            iconPaint.strokeWidth = r * 0.14f
+            iconPaint.alpha = 150
             val oval2 = RectF(cx - r, cy - r, cx + r, cy + r)
             canvas.drawArc(oval2, 210f, 120f, false, iconPaint)
+
+            // Reset
             iconPaint.style = Paint.Style.FILL
             iconPaint.strokeWidth = 0f
+            iconPaint.alpha = 255
         }
+
+        // ── Touch ──────────────────────────────────────────────────────────────
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (event.action == MotionEvent.ACTION_UP) {
@@ -399,12 +560,11 @@ class AirDropIslandOverlay(private val context: Context) {
                     }
                     data.stage == Stage.TRANSFER -> {
                         onToggleExpand()
-                        requestLayout()
                         return true
                     }
                 }
             }
-            return true // consume all touches so they don't fall through
+            return true // consume all touches
         }
     }
 
@@ -413,25 +573,20 @@ class AirDropIslandOverlay(private val context: Context) {
     companion object {
         private const val TAG = "AirDropIsland"
 
-        /** Y offset below the status bar to sit around the punch-hole */
-        private const val STATUS_BAR_OFFSET_PX = 20
-
-        // dp values expressed in px at 480 dpi (Razr 60 Ultra ~440 ppi)
-        private const val PILL_H              = 148   // px compact height
-        private const val PILL_COMPACT_W      = 420   // px compact width
-        private const val PILL_EXPANDED_MAX_W = 1200
-        private const val PILL_EXPANDED_ASK_H      = 580
-        private const val PILL_EXPANDED_TRANSFER_H = 220
-
-        private val INSTANCE_LOCK = Any()
+        // Design values in dp (Razr 60 Ultra ~440 ppi ≈ 2.75× density)
+        private const val PILL_H_DP                  = 44f   // compact height
+        private const val PILL_COMPACT_W_DP          = 160f  // compact width (left icon + ring + right label)
+        private const val PILL_EXPANDED_ASK_H_DP     = 220f
+        private const val PILL_EXPANDED_TRANSFER_H_DP = 76f
+        private const val RING_RADIUS_DP             = 14f   // ring radius around camera
 
         @Volatile private var sInstance: AirDropIslandOverlay? = null
+        private val INSTANCE_LOCK = Any()
 
-        fun get(context: Context): AirDropIslandOverlay {
-            return sInstance ?: synchronized(INSTANCE_LOCK) {
+        fun get(context: Context): AirDropIslandOverlay =
+            sInstance ?: synchronized(INSTANCE_LOCK) {
                 sInstance ?: AirDropIslandOverlay(context.applicationContext).also { sInstance = it }
             }
-        }
 
         fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t.coerceIn(0f, 1f)
     }

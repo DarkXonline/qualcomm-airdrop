@@ -52,6 +52,14 @@ NOW_SECS=0
 # Cleared when receive.log resets or terminal outcome is detected.
 last_auto_offer_key=""
 
+# ── Transfer progress tracking ────────────────────────────────────────────────
+# State for real-time staging-file progress polling (0.4 s cadence).
+_xfer_active=0        # 1 while a transfer is in progress
+_xfer_sender=""
+_xfer_file=""
+_xfer_total_bytes=0   # expected total bytes parsed from receive.log; 0 = unknown
+_xfer_last_pct=-1     # last percentage broadcast (avoids redundant broadcasts)
+
 update_now_secs() {
   NOW_SECS=""
   if [ -r /proc/uptime ]; then
@@ -92,17 +100,23 @@ broadcast_state_changed() {
 
 # Broadcast transfer progress for auto-mode receiving (and done/hide states).
 # stage: transfer | done | hide
+# progress: integer 0..100, or -1 for indeterminate (omitted / empty → -1)
+# detail: human-readable string e.g. "11.2 / 24.9 MB"
 broadcast_transfer_progress() {
   sender="$1"
   file="$2"
   stage="$3"
+  progress="${4:--1}"
+  detail="${5:-}"
   am broadcast \
     -a com.th0rgal.razrairdrop.ACTION_TRANSFER_PROGRESS \
     -n com.th0rgal.razrairdrop/.AirDropBroadcastReceiver \
     -f 0x01000020 \
-    --es sender "$sender" \
-    --es file   "$file" \
-    --es stage  "$stage" >/dev/null 2>&1 || true
+    --es sender   "$sender" \
+    --es file     "$file" \
+    --es stage    "$stage" \
+    --ei progress "$progress" \
+    --es detail   "$detail" >/dev/null 2>&1 || true
 }
 
 is_discoverable() {
@@ -193,6 +207,83 @@ scan_received_files() {
   done
 }
 
+# ── Real-time transfer progress ───────────────────────────────────────────────
+
+# Parse the expected total byte count from receive.log.
+# Handles patterns like:
+#   "(24,900,000 bytes)"  →  24900000
+#   "24900000 B"          →  24900000
+#   "24.9 MB"             →  26110156  (approx)
+parse_total_bytes_from_log() {
+  log_path="$1"
+  [ -f "$log_path" ] || { printf '0'; return; }
+  # Pattern 1: "(NNN[,NNN]* bytes)" — strip commas
+  match="$(grep -oiE '\([0-9,]+ bytes?\)' "$log_path" 2>/dev/null | tail -n1 | tr -cd '0-9')"
+  if [ -n "$match" ]; then printf '%s' "$match"; return; fi
+  # Pattern 2: "NNN B" or "NNN bytes" at start of token
+  match="$(grep -oiE '[0-9]+ [bB]' "$log_path" 2>/dev/null | tail -n1 | tr -cd '0-9')"
+  if [ -n "$match" ]; then printf '%s' "$match"; return; fi
+  # Pattern 3: "NN.N MB" — multiply by 1048576
+  mb="$(grep -oiE '[0-9]+\.[0-9]+ MB' "$log_path" 2>/dev/null | tail -n1 | grep -oE '[0-9]+\.[0-9]+')"
+  if [ -n "$mb" ]; then
+    int_part="${mb%%.*}"
+    frac_part="${mb#*.}"
+    # Compute int_part*1048576 + frac_part*1048576/10^len(frac_part)
+    frac_len="${#frac_part}"
+    frac_val=0
+    case "$frac_len" in
+      1) frac_val=$(( frac_part * 104858 )) ;;   # /10 * 1048576 ≈ * 104857.6
+      2) frac_val=$(( frac_part * 10486  )) ;;   # /100 * 1048576
+      3) frac_val=$(( frac_part * 1049   )) ;;   # /1000 * 1048576
+      *) frac_val=0 ;;
+    esac
+    printf '%s' $(( int_part * 1048576 + frac_val ))
+    return
+  fi
+  printf '0'
+}
+
+# Sum the byte sizes of all .owly-staging-* files under DOWNLOAD_DIR.
+staging_current_bytes() {
+  dl_dir="$(resolve_download_dir)"
+  total=0
+  for f in "$dl_dir"/.owly-staging-*; do
+    [ -f "$f" ] || continue
+    sz="$(wc -c < "$f" 2>/dev/null | tr -cd '0-9')"
+    [ -n "$sz" ] && total=$((total + sz))
+  done
+  printf '%s' "$total"
+}
+
+# Called every 0.4 s while a transfer is active to broadcast real-time % to the island.
+poll_transfer_progress() {
+  [ "$_xfer_active" = "1" ] || return 0
+
+  cur="$(staging_current_bytes)"
+
+  if [ "$_xfer_total_bytes" -gt 0 ]; then
+    pct=$(( cur * 100 / _xfer_total_bytes ))
+    # Clamp to 1..99 (never 0 and never 100 until "delivered" terminal)
+    [ "$pct" -lt 1 ] && pct=1
+    [ "$pct" -gt 99 ] && pct=99
+
+    # Format human detail string: "11.2 / 24.9 MB"
+    cur_mb_int=$(( cur / 1048576 ))
+    cur_mb_frac=$(( (cur % 1048576) * 10 / 1048576 ))
+    tot_mb_int=$(( _xfer_total_bytes / 1048576 ))
+    tot_mb_frac=$(( (_xfer_total_bytes % 1048576) * 10 / 1048576 ))
+    _detail="${cur_mb_int}.${cur_mb_frac} / ${tot_mb_int}.${tot_mb_frac} MB"
+  else
+    pct=-1
+    _detail=""
+  fi
+
+  if [ "$pct" != "$_xfer_last_pct" ]; then
+    _xfer_last_pct="$pct"
+    broadcast_transfer_progress "$_xfer_sender" "$_xfer_file" "transfer" "$pct" "$_detail"
+  fi
+}
+
 check_incoming_prompt() {
   [ -f "$RX_LOG" ] || return 0
   rx_bytes="$(file_byte_size "$RX_LOG")"
@@ -200,6 +291,8 @@ check_incoming_prompt() {
     last_rx_bytes=0
     last_prompt_key=""
     last_auto_offer_key=""
+    _xfer_active=0
+    _xfer_last_pct=-1
     if [ -f "$PENDING_FILE" ]; then
       rm -f "$PENDING_FILE"
       "$CTL" status >/dev/null 2>&1 || true
@@ -332,7 +425,14 @@ check_incoming_prompt() {
       _file="$(printf '%s' "$offer_files" | sed 's/,.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
       [ -z "$_file" ] && _file="file"
       echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] auto-mode incoming: sender='$_sender' file='$_file'"
-      broadcast_transfer_progress "$_sender" "$_file" "transfer"
+      # Start real-time progress tracking
+      _xfer_active=1
+      _xfer_sender="$_sender"
+      _xfer_file="$_file"
+      _xfer_last_pct=-1
+      _xfer_total_bytes="$(parse_total_bytes_from_log "$RX_LOG")"
+      echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] transfer total_bytes=$_xfer_total_bytes"
+      broadcast_transfer_progress "$_sender" "$_file" "transfer" "-1" ""
     fi
 
   # ── Terminal outcome for a known auto-mode receive: flip island to done/hide ──
@@ -340,12 +440,14 @@ check_incoming_prompt() {
     if [ -n "$last_auto_offer_key" ] && [ -n "$terminal_line" ]; then
       if printf '%s\n' "$terminal_line" | grep -qi 'delivered'; then
         echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] auto-mode delivered — island done"
-        broadcast_transfer_progress "" "" "done"
+        broadcast_transfer_progress "" "" "done" "100" ""
       else
         echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] auto-mode terminal (hide): $terminal_line"
-        broadcast_transfer_progress "" "" "hide"
+        broadcast_transfer_progress "" "" "hide" "-1" ""
       fi
       last_auto_offer_key=""
+      _xfer_active=0
+      _xfer_last_pct=-1
     fi
     if [ -f "$PENDING_FILE" ]; then
       rm -f "$PENDING_FILE"
@@ -402,6 +504,8 @@ dispatch_ctl_line() {
       auto_off_rx_bytes=0
       last_prompt_key=""
       last_auto_offer_key=""
+      _xfer_active=0
+      _xfer_last_pct=-1
       ;;
   esac
   if [ -n "$rc_file" ]; then
@@ -442,6 +546,7 @@ while true; do
   # Check incoming Ask-mode prompt every ~0.4s for snappy heads-up popups
   if [ $((tick % 2)) -eq 0 ]; then
     check_incoming_prompt
+    poll_transfer_progress
   fi
   # Enforce idle discoverable auto-off every ~1s
   if [ $((tick % 5)) -eq 0 ]; then
