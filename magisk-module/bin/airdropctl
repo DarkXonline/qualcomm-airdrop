@@ -170,9 +170,10 @@ cmd_load() {
 }
 
 setup_port8770_redirect() {
-  # Apple iOS AirDrop sends /Discover to hardcoded port 8770; owly receive listens on 8771.
-  ip6tables -t nat -C PREROUTING -i awdl0 -p tcp --dport 8770 -j REDIRECT --to-ports 8771 2>/dev/null || \
-    ip6tables -t nat -A PREROUTING -i awdl0 -p tcp --dport 8770 -j REDIRECT --to-ports 8771 2>/dev/null || true
+  # Remove any stale 8770->8771 REDIRECT rule (IPv6 REDIRECT rewrites dst to ::1,
+  # blackholing link-local :8770 instead of returning ECONNREFUSED for :8771 fallback;
+  # both iOS and omdrop dial the mDNS-advertised port 8771 directly).
+  ip6tables -t nat -D PREROUTING -i awdl0 -p tcp --dport 8770 -j REDIRECT --to-ports 8771 2>/dev/null || true
 }
 
 cleanup_port8770_redirect() {
