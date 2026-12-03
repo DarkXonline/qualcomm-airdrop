@@ -1,5 +1,7 @@
 #!/system/bin/sh
-# Control CLI for Razr 60 Ultra Native AirDrop (RAM-only AWDL + owly).
+# Control CLI for Xiaomi 15 (dada) Native AirDrop (RAM-only AWDL + owly).
+# Hardened build: root-only control, pre-flight checks, automatic rollback to the
+# stock Wi-Fi driver, and a boot-loop guard.
 # Compatible with Android mksh / Toybox POSIX sh.
 # Never modifies /vendor, /vendor_dlkm, or /boot.
 
@@ -9,13 +11,17 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MODDIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 RUN_DIR="/data/local/tmp/awdl"
-CFG_DIR="/data/adb/razr-airdrop"
+CFG_DIR="/data/adb/xiaomi15-airdrop"
 if [ ! -d /data/adb ] || ! mkdir -p "$CFG_DIR" 2>/dev/null; then
   CFG_DIR="$RUN_DIR/config"
   mkdir -p "$CFG_DIR"
 fi
 mkdir -p "$RUN_DIR" "$CFG_DIR/home" "$CFG_DIR/state"
-chmod 0755 "$RUN_DIR" 2>/dev/null || true
+chmod 0700 "$RUN_DIR" 2>/dev/null || true
+chmod 0700 "$CFG_DIR" 2>/dev/null || true
+if [ ! -f "$CFG_DIR/config.env" ] && [ -f /data/adb/razr-airdrop/config.env ]; then
+  cp /data/adb/razr-airdrop/config.env "$CFG_DIR/config.env" 2>/dev/null || true
+fi
 
 CFG_FILE="$CFG_DIR/config.env"
 PARAMS="/sys/module/qca_cld3_peach_v2/parameters"
@@ -26,14 +32,19 @@ LAST_ERR_FILE="$RUN_DIR/last_error.txt"
 EPHEMERAL_FLAG="$RUN_DIR/ephemeral_radio"
 PEER_NAMES_FILE="$RUN_DIR/peer_names.tsv"
 
-KO_PATH="${KO_PATH:-$MODDIR/qca_cld3_peach_v2-awdl.ko}"
-[ -f "$KO_PATH" ] || KO_PATH="/data/local/tmp/awdl/qca_cld3_peach_v2-awdl.ko"
+# Only ever execute / load files shipped inside the module directory.
+KO_PATH="$MODDIR/qca_cld3_peach_v2-awdl.ko"
+OWLY_BIN="$MODDIR/bin/owly"
 
-OWLY_BIN="${OWLY_BIN:-$MODDIR/bin/owly}"
-[ -x "$OWLY_BIN" ] || OWLY_BIN="/data/local/tmp/awdl/owly-aarch64-musl"
+# Stock driver this build was ABI-verified against (xiaomi.eu OS3.0.307.0.WOCCNXM).
+STOCK_KO="/vendor_dlkm/lib/modules/qca_cld3_peach_v2.ko"
+STOCK_KO_SHA256="592a1169bbfd6103b40e0887a5786748b386b46ac03f929bd861cf3eab73f325"
+REQUIRED_MODS="cfg80211 cnss_prealloc qcom_iommu_util ipam sched_walt qcom_va_minidump cnss_nl cnss_utils cnss2 rproc_qcom_common qmi_helpers"
+LOAD_MARKER="$CFG_DIR/.load_pending"
+LOAD_LOG="$RUN_DIR/load.log"
 
 # Defaults
-DEVICE_NAME="Razr 60 Ultra"
+DEVICE_NAME="Xiaomi 15"
 DOWNLOAD_DIR="/sdcard/Download/AirDrop"
 RECEIVE_MODE="off"
 PREFERRED_MODE="ask"
@@ -41,6 +52,7 @@ AWDL_CHANNEL="6"
 AWDL_FREQ="2437"
 AWDL_MAC="02:17:f2:60:00:02"
 AUTO_START="0"
+LOAD_AT_BOOT="0"
 
 normalize_channel() {
   case "$AWDL_CHANNEL" in
@@ -74,9 +86,10 @@ save_config() {
     printf 'AWDL_FREQ=%s\n' "$(shell_quote "$AWDL_FREQ")"
     printf 'AWDL_MAC=%s\n' "$(shell_quote "$AWDL_MAC")"
     printf 'AUTO_START=%s\n' "$(shell_quote "$AUTO_START")"
+    printf 'LOAD_AT_BOOT=%s\n' "$(shell_quote "$LOAD_AT_BOOT")"
   } > "$tmp"
   mv -f "$tmp" "$CFG_FILE"
-  chmod 0644 "$CFG_FILE" 2>/dev/null || true
+  chmod 0600 "$CFG_FILE" 2>/dev/null || true
 }
 
 json_escape() {
@@ -144,30 +157,228 @@ notify_app_state() {
   am broadcast -a com.th0rgal.razrairdrop.ACTION_STATE_CHANGED -p com.th0rgal.razrairdrop >/dev/null 2>&1 || true
 }
 
+log_load() {
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOAD_LOG"
+}
+
+sha256_of() {
+  sha256sum "$1" 2>/dev/null | cut -d' ' -f1
+}
+
+expected_ko_sha() {
+  grep ' qca_cld3_peach_v2-awdl.ko$' "$MODDIR/SHA256SUMS.txt" 2>/dev/null | cut -d' ' -f1
+}
+
+# All checks run BEFORE the stock driver is touched. Any failure = nothing changes.
+preflight() {
+  dev="$(getprop ro.product.device 2>/dev/null)"
+  if [ "$dev" != "dada" ]; then
+    set_error "Wrong device '$dev' (this build is only for Xiaomi 15 / dada)"; return 1
+  fi
+  if ! grep -q '^Linux version 6\.6\.118' /proc/version 2>/dev/null; then
+    set_error "Kernel is not 6.6.118 ($(cut -d' ' -f3 /proc/version 2>/dev/null))"; return 1
+  fi
+  if [ ! -f "$KO_PATH" ]; then
+    set_error "Missing $KO_PATH"; return 1
+  fi
+  exp="$(expected_ko_sha)"
+  got="$(sha256_of "$KO_PATH")"
+  if [ -z "$exp" ] || [ "$exp" != "$got" ]; then
+    set_error "Patched driver checksum mismatch (corrupt module?)"; return 1
+  fi
+  if [ ! -f "$STOCK_KO" ]; then
+    set_error "Stock driver $STOCK_KO not found"; return 1
+  fi
+  if [ "$(sha256_of "$STOCK_KO")" != "$STOCK_KO_SHA256" ]; then
+    set_error "Stock Wi-Fi driver differs from OS3.0.307.0 (ROM updated?). Refusing to swap drivers."; return 1
+  fi
+  for m in $REQUIRED_MODS; do
+    if [ ! -d "/sys/module/$m" ]; then
+      set_error "Required kernel module '$m' is not loaded"; return 1
+    fi
+  done
+  if is_softap_active; then
+    set_error "Wi-Fi Hotspot is active - turn off Hotspot first"; return 1
+  fi
+  return 0
+}
+
+wifi_off() {
+  svc wifi disable >/dev/null 2>&1 || true
+  sleep 2
+  for iface in wlan0 wlan1 wlan2 p2p0; do
+    ip link set "$iface" down >/dev/null 2>&1 || true
+  done
+  sleep 1
+}
+
+wifi_on() {
+  svc wifi enable >/dev/null 2>&1 || true
+}
+
+wait_wlan0() {
+  limit="${1:-40}"
+  i=0
+  while [ ! -d /sys/class/net/wlan0 ] && [ "$i" -lt "$limit" ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+  [ -d /sys/class/net/wlan0 ]
+}
+
+rmmod_wlan() {
+  i=0
+  while [ -d /sys/module/qca_cld3_peach_v2 ] && [ "$i" -lt 20 ]; do
+    rmmod qca_cld3_peach_v2 >> "$LOAD_LOG" 2>&1 || true
+    [ -d /sys/module/qca_cld3_peach_v2 ] || break
+    sleep 0.5 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  [ ! -d /sys/module/qca_cld3_peach_v2 ]
+}
+
+# Put the stock Xiaomi driver back (unloading the patched one first if needed).
+restore_stock() {
+  if [ -d /sys/module/qca_cld3_peach_v2 ]; then
+    if is_driver_loaded; then
+      rmmod_wlan || return 1
+    else
+      return 0
+    fi
+  fi
+  insmod "$STOCK_KO" >> "$LOAD_LOG" 2>&1
+}
+
+capture_kernel_log() {
+  dmesg 2>/dev/null | grep -iE 'qca_cld3|disagrees|Unknown symbol|module verification|cfi|cnss' | tail -n 40 >> "$LOAD_LOG"
+}
+
+clear_marker_later() {
+  # If the phone survives 90 s with the swapped driver, drop the boot-loop marker.
+  nohup sh -c "sleep 90; rm -f '$LOAD_MARKER'" >/dev/null 2>&1 &
+}
+
 cmd_load() {
   force="${1:-}"
   if is_driver_loaded && [ "$force" != "--force" ]; then
     echo "Patched AWDL driver already loaded"
     return 0
   fi
-  if [ ! -f "$KO_PATH" ]; then
-    set_error "Missing kernel module: $KO_PATH"
-    echo "ERROR: Missing $KO_PATH" >&2
+  if ! preflight; then
+    echo "ERROR: $(cat "$LAST_ERR_FILE" 2>/dev/null)" >&2
     return 1
   fi
-  svc wifi disable >/dev/null 2>&1 || true
-  sleep 1
-  rmmod qca_cld3_peach_v2 2>/dev/null || true
-  if ! insmod "$KO_PATH"; then
-    svc wifi enable >/dev/null 2>&1 || true
-    set_error "insmod failed for $KO_PATH"
-    echo "ERROR: insmod failed" >&2
+  log_load "=== driver swap: stock -> patched ==="
+  echo "$(date +%s)" > "$LOAD_MARKER"
+  wifi_off
+  if [ -d /sys/module/qca_cld3_peach_v2 ] && ! rmmod_wlan; then
+    wifi_on
+    rm -f "$LOAD_MARKER"
+    set_error "Stock Wi-Fi driver is busy (rmmod failed); stock driver left in place"
+    echo "ERROR: $(cat "$LAST_ERR_FILE")" >&2
+    return 1
+  fi
+  if ! insmod "$KO_PATH" >> "$LOAD_LOG" 2>&1; then
+    capture_kernel_log
+    log_load "patched insmod failed -> restoring stock"
+    if restore_stock; then
+      wifi_on
+      set_error "Kernel rejected the patched driver; stock Wi-Fi restored (see $LOAD_LOG)"
+    else
+      wifi_on
+      set_error "Kernel rejected the patched driver AND stock reload failed - reboot to restore Wi-Fi"
+    fi
+    rm -f "$LOAD_MARKER"
+    echo "ERROR: $(cat "$LAST_ERR_FILE")" >&2
     return 1
   fi
   sleep 2
-  svc wifi enable >/dev/null 2>&1 || true
+  wifi_on
+  if ! wait_wlan0 40; then
+    capture_kernel_log
+    log_load "wlan0 did not appear with patched driver -> rolling back"
+    wifi_off
+    if restore_stock; then
+      wifi_on
+      set_error "Patched driver loaded but Wi-Fi did not come up; rolled back to stock"
+    else
+      wifi_on
+      set_error "Patched driver failed and stock reload failed - reboot to restore Wi-Fi"
+    fi
+    rm -f "$LOAD_MARKER"
+    echo "ERROR: $(cat "$LAST_ERR_FILE")" >&2
+    return 1
+  fi
+  clear_marker_later
   clear_error
+  log_load "patched driver active"
   echo "Loaded $KO_PATH in RAM (stock /vendor untouched)"
+}
+
+cmd_unload() {
+  if ! is_driver_loaded; then
+    echo "Stock Wi-Fi driver already active"
+    return 0
+  fi
+  cmd_stop >/dev/null 2>&1 || true
+  log_load "=== driver swap: patched -> stock ==="
+  wifi_off
+  if restore_stock; then
+    wifi_on
+    clear_error
+    echo "Stock Wi-Fi driver restored"
+  else
+    wifi_on
+    set_error "Could not restore stock driver - reboot to restore Wi-Fi"
+    echo "ERROR: $(cat "$LAST_ERR_FILE")" >&2
+    return 1
+  fi
+}
+
+# Safe first test: unload and reload ONLY the stock Xiaomi driver.
+cmd_test_stock_cycle() {
+  if is_driver_loaded; then
+    echo "Patched driver is loaded; run 'unload' first" >&2
+    return 1
+  fi
+  if ! preflight; then
+    echo "ERROR: $(cat "$LAST_ERR_FILE" 2>/dev/null)" >&2
+    return 1
+  fi
+  log_load "=== test: stock driver unload/reload cycle ==="
+  echo "$(date +%s)" > "$LOAD_MARKER"
+  wifi_off
+  if ! rmmod_wlan; then
+    wifi_on
+    rm -f "$LOAD_MARKER"
+    echo "RESULT: stock driver could not be unloaded (busy). Nothing changed." >&2
+    return 1
+  fi
+  if ! insmod "$STOCK_KO" >> "$LOAD_LOG" 2>&1; then
+    capture_kernel_log
+    rm -f "$LOAD_MARKER"
+    echo "RESULT: stock driver did NOT reload - reboot to restore Wi-Fi, and do not use the patched driver." >&2
+    return 1
+  fi
+  sleep 2
+  wifi_on
+  if wait_wlan0 40; then
+    clear_marker_later
+    echo "RESULT: OK - stock driver unload/reload works on this phone."
+  else
+    rm -f "$LOAD_MARKER"
+    echo "RESULT: stock driver reloaded but wlan0 did not appear - reboot, and do not use the patched driver." >&2
+    return 1
+  fi
+}
+
+cmd_preflight() {
+  if preflight; then
+    echo "Preflight OK: device, kernel, stock driver checksum and dependencies all match."
+  else
+    echo "Preflight FAILED: $(cat "$LAST_ERR_FILE" 2>/dev/null)" >&2
+    return 1
+  fi
 }
 
 setup_port8770_redirect() {
@@ -417,7 +628,11 @@ cmd_set_config() {
         shift 2
         ;;
       --auto-start)
-        AUTO_START="${2:-0}"
+        case "${2:-0}" in 1) AUTO_START=1 ;; *) AUTO_START=0 ;; esac
+        shift 2
+        ;;
+      --load-at-boot)
+        case "${2:-0}" in 1) LOAD_AT_BOOT=1 ;; *) LOAD_AT_BOOT=0 ;; esac
         shift 2
         ;;
       *)
@@ -698,6 +913,7 @@ emit_state_json() {
   printf '"freq":%s,' "$AWDL_FREQ"
   printf '"mac":"%s",' "$(json_escape "$AWDL_MAC")"
   printf '"auto_start":%s,' "$([ "$AUTO_START" = "1" ] && echo true || echo false)"
+  printf '"load_at_boot":%s,' "$([ "$LOAD_AT_BOOT" = "1" ] && echo true || echo false)"
   printf '"pending_request":"%s",' "$(json_escape "$pending")"
   printf '"last_error":"%s",' "$(json_escape "$last_err")"
   printf '"peers":'
@@ -724,7 +940,24 @@ case "$cmd" in
     ;;
   load)
     cmd_load "${1:-}"
+    rc=$?
     write_state
+    exit "$rc"
+    ;;
+  unload)
+    cmd_unload
+    rc=$?
+    write_state
+    exit "$rc"
+    ;;
+  test-stock-cycle)
+    cmd_test_stock_cycle
+    rc=$?
+    write_state
+    exit "$rc"
+    ;;
+  preflight)
+    cmd_preflight
     ;;
   up|start)
     cmd_start "${1:-$PREFERRED_MODE}"
@@ -767,7 +1000,7 @@ case "$cmd" in
     cmd_answer "n"
     ;;
   logs)
-    for f in service.log airdropd.log standalone.log receive.log; do
+    for f in service.log load.log airdropd.log standalone.log receive.log; do
       if [ -f "$RUN_DIR/$f" ]; then
         echo "=== $f ==="
         tail -n 40 "$RUN_DIR/$f"
@@ -775,7 +1008,7 @@ case "$cmd" in
     done
     ;;
   *)
-    echo "Usage: $0 {status|load|start [ask|auto|send-only]|stop|toggle|set-mode <off|ask|auto>|set-config [--name .. --dir .. --channel .. --mac .. --auto-start 0|1]|ensure-radio|release-radio|browse [secs]|send [--mac ..|--to ..] [--url ..] [files...]|accept|decline|logs}" >&2
+    echo "Usage: $0 {status|preflight|test-stock-cycle|load|unload|start [ask|auto|send-only]|stop|toggle|set-mode <off|ask|auto>|set-config [--name .. --dir .. --channel .. --mac .. --auto-start 0|1 --load-at-boot 0|1]|ensure-radio|release-radio|browse [secs]|send [--mac ..|--to ..] [--url ..] [files...]|accept|decline|logs}" >&2
     exit 1
     ;;
 esac

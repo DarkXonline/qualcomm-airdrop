@@ -1,21 +1,36 @@
 #!/system/bin/sh
-# Razr 60 Ultra Native AirDrop — Magisk / KernelSU late_start service
+# Xiaomi 15 (dada) Native AirDrop - KernelSU / Magisk late_start service (hardened)
 # Strictly RAM-only: never modifies /vendor, /vendor_dlkm, or /boot.
+#
+# By default this does NOT touch the Wi-Fi driver at boot. The patched driver is
+# only loaded when you start AirDrop (app / tile / airdropctl), or at boot if you
+# explicitly enable LOAD_AT_BOOT=1 or AUTO_START=1.
 
 MODDIR="${0%/*}"
 RUN_DIR="/data/local/tmp/awdl"
-CFG_DIR="/data/adb/razr-airdrop"
+CFG_DIR="/data/adb/xiaomi15-airdrop"
 LOG="$RUN_DIR/service.log"
+CTL="$MODDIR/bin/airdropctl"
 
 mkdir -p "$RUN_DIR" "$CFG_DIR"
-chmod 0755 "$RUN_DIR" "$CFG_DIR"
+chmod 0700 "$RUN_DIR" "$CFG_DIR"
+rm -rf "$RUN_DIR/ipc" "$RUN_DIR/cmd.req" "$RUN_DIR/cmd.resp" 2>/dev/null
+ln -sfn "$CTL" "$RUN_DIR/airdropctl" 2>/dev/null || true
 
 log() {
   echo "$(date '+%Y-%m-%d %H:%M:%S') [service] $*" >> "$LOG"
 }
 
+# 0. Boot-loop guard: a leftover marker means the last driver swap never
+#    finished (crash / forced reboot). Disable every automatic load.
+GUARD_TRIPPED=0
+if [ -f "$CFG_DIR/.load_pending" ]; then
+  mv -f "$CFG_DIR/.load_pending" "$CFG_DIR/.load_crashed"
+  GUARD_TRIPPED=1
+  log "Boot-loop guard: previous driver swap did not complete; disabling LOAD_AT_BOOT/AUTO_START"
+fi
+
 # 1. Wait for Android boot completion
-log "Waiting for sys.boot_completed=1"
 i=0
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
   sleep 2
@@ -24,37 +39,58 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 log "Boot completed (waited $((i * 2))s)"
 
-# 2. Wait briefly for stock Wi-Fi driver to settle before RAM swap
-i=0
-while ! grep -q '^qca_cld3_peach_v2 ' /proc/modules 2>/dev/null; do
-  sleep 1
-  i=$((i + 1))
-  [ "$i" -ge 30 ] && break
-done
-
-# 3. Load patched AWDL kernel module strictly in RAM
-if [ ! -e /sys/module/qca_cld3_peach_v2/parameters/awdl_enable ]; then
-  log "Loading RAM-only qca_cld3_peach_v2-awdl.ko"
-  "$MODDIR/bin/airdropctl" load >> "$LOG" 2>&1 || log "WARN: module load returned $?"
-else
-  log "Patched qca_cld3_peach_v2-awdl.ko already active"
+if [ "$GUARD_TRIPPED" = "1" ]; then
+  "$CTL" set-config --auto-start 0 --load-at-boot 0 >/dev/null 2>&1 || true
 fi
 
-# 4. Launch lightweight control & supervision daemon
+# 1b. Install bundled companion APK once if not yet installed
+if [ -f "$MODDIR/xiaomi15-airdrop.apk" ] && [ ! -f "$CFG_DIR/.apk_installed" ]; then
+  if ! pm list packages com.th0rgal.razrairdrop 2>/dev/null | grep -q 'com.th0rgal.razrairdrop'; then
+    log "Installing bundled xiaomi15-airdrop.apk"
+    if pm install -r "$MODDIR/xiaomi15-airdrop.apk" >> "$LOG" 2>&1; then
+      touch "$CFG_DIR/.apk_installed"
+    fi
+  else
+    touch "$CFG_DIR/.apk_installed"
+  fi
+fi
+
+# 2. Start the supervisor daemon (root-only; no IPC exposed to apps)
 if [ -x "$MODDIR/bin/airdropd" ]; then
   log "Starting airdropd"
   nohup "$MODDIR/bin/airdropd" >> "$RUN_DIR/airdropd.log" 2>&1 &
 fi
 
-# 5. Optionally auto-start AWDL + receiver if user enabled auto-start in config
+# 3. Read user config (only from the root-only config dir)
+AUTO_START=0
+LOAD_AT_BOOT=0
+RECEIVE_MODE=off
 if [ -f "$CFG_DIR/config.env" ]; then
   # shellcheck disable=SC1090
   . "$CFG_DIR/config.env"
 fi
-if [ "${AUTO_START:-0}" = "1" ] && [ "${RECEIVE_MODE:-off}" != "off" ]; then
+
+if [ "$GUARD_TRIPPED" = "1" ]; then
+  log "Skipping driver load this boot (boot-loop guard)"
+elif [ "${AUTO_START:-0}" = "1" ] && [ "${RECEIVE_MODE:-off}" != "off" ]; then
+  # Give the stock driver time to settle first
+  i=0
+  while ! grep -q '^qca_cld3_peach_v2 ' /proc/modules 2>/dev/null; do
+    sleep 1; i=$((i + 1)); [ "$i" -ge 30 ] && break
+  done
+  sleep 20
   log "AUTO_START=1 (mode=${RECEIVE_MODE}); starting AirDrop"
-  "$MODDIR/bin/airdropctl" start "$RECEIVE_MODE" >> "$LOG" 2>&1 || log "WARN: auto-start returned $?"
+  "$CTL" start "$RECEIVE_MODE" >> "$LOG" 2>&1 || log "WARN: auto-start returned $?"
+elif [ "${LOAD_AT_BOOT:-0}" = "1" ]; then
+  i=0
+  while ! grep -q '^qca_cld3_peach_v2 ' /proc/modules 2>/dev/null; do
+    sleep 1; i=$((i + 1)); [ "$i" -ge 30 ] && break
+  done
+  sleep 20
+  log "LOAD_AT_BOOT=1; loading patched driver"
+  "$CTL" load >> "$LOG" 2>&1 || log "WARN: module load returned $?"
 else
-  "$MODDIR/bin/airdropctl" status > "$RUN_DIR/state.json" 2>/dev/null || true
-  chmod 0644 "$RUN_DIR/state.json" 2>/dev/null || true
+  log "Patched driver not loaded at boot (default). Start AirDrop from the app/tile, or: su -c $CTL load"
 fi
+
+"$CTL" status > /dev/null 2>&1 || true

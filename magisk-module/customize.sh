@@ -1,19 +1,46 @@
 #!/system/bin/sh
-# Magisk / KernelSU module installer for Razr 60 Ultra Native AirDrop (RAM-only)
+# KernelSU / Magisk module installer - Xiaomi 15 (dada) Native AirDrop (hardened, RAM-only)
 SKIPUNZIP=0
 
+STOCK_KO="/vendor_dlkm/lib/modules/qca_cld3_peach_v2.ko"
+STOCK_KO_SHA256="592a1169bbfd6103b40e0887a5786748b386b46ac03f929bd861cf3eab73f325"
+
 ui_print "*************************************************"
-ui_print " Razr 60 Ultra — Native AirDrop (AWDL / owly)"
-ui_print " RAM-only module: zero /vendor or /boot edits"
+ui_print " Xiaomi 15 (dada) - Native AirDrop (AWDL / owly)"
+ui_print " Target: OS3.0.307.0.WOCCNXM / kernel 6.6.118"
+ui_print " RAM-only: zero /vendor or /boot edits"
 ui_print "*************************************************"
 
-if [ ! -f "$MODPATH/qca_cld3_peach_v2-awdl.ko" ]; then
-  abort "! Missing qca_cld3_peach_v2-awdl.ko in module zip"
+DEV="$(getprop ro.product.device 2>/dev/null)"
+if [ "$DEV" != "dada" ]; then
+  abort "! This module is only for Xiaomi 15 (dada). Detected: '$DEV'"
 fi
 
-if [ ! -f "$MODPATH/bin/owly" ]; then
-  abort "! Missing bin/owly in module zip"
+KVER="$(cut -d' ' -f3 /proc/version 2>/dev/null)"
+ui_print "- Kernel: $KVER"
+case "$KVER" in
+  6.6.118*) ;;
+  *) abort "! Kernel must be 6.6.118 (found '$KVER')" ;;
+esac
+
+if [ ! -f "$STOCK_KO" ]; then
+  abort "! Stock Wi-Fi driver not found at $STOCK_KO"
 fi
+if [ "$(sha256sum "$STOCK_KO" | cut -d' ' -f1)" != "$STOCK_KO_SHA256" ]; then
+  abort "! Stock Wi-Fi driver differs from OS3.0.307.0.WOCCNXM - this build would not match. Aborting."
+fi
+ui_print "- Stock Wi-Fi driver matches OS3.0.307.0 (ABI-verified)"
+
+for f in qca_cld3_peach_v2-awdl.ko bin/owly bin/airdropctl bin/airdropd SHA256SUMS.txt; do
+  [ -f "$MODPATH/$f" ] || abort "! Missing $f in module zip"
+done
+
+ui_print "- Verifying module file checksums"
+while read -r want file; do
+  [ -z "$file" ] && continue
+  got="$(sha256sum "$MODPATH/$file" 2>/dev/null | cut -d' ' -f1)"
+  [ "$got" = "$want" ] || abort "! Checksum mismatch for $file (corrupt download?)"
+done < "$MODPATH/SHA256SUMS.txt"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/service.sh" 0 0 0755
@@ -22,8 +49,23 @@ set_perm "$MODPATH/bin/owly" 0 0 0755
 set_perm "$MODPATH/bin/airdropctl" 0 0 0755
 set_perm "$MODPATH/bin/airdropd" 0 0 0755
 
-mkdir -p /data/adb/razr-airdrop
-chmod 0755 /data/adb/razr-airdrop
+mkdir -p /data/adb/xiaomi15-airdrop
+chmod 0700 /data/adb/xiaomi15-airdrop
+# Never carry over auto-load settings from older installs: start safe.
+if [ -f /data/adb/xiaomi15-airdrop/config.env ]; then
+  sed -i -e "s/^AUTO_START=.*/AUTO_START='0'/" -e "s/^LOAD_AT_BOOT=.*/LOAD_AT_BOOT='0'/" /data/adb/xiaomi15-airdrop/config.env
+fi
+rm -f /data/adb/xiaomi15-airdrop/.load_pending
 
-ui_print "- Installed to $MODPATH"
-ui_print "- Reboot to load patched AWDL module in RAM and start airdropd"
+if [ -f "$MODPATH/xiaomi15-airdrop.apk" ] && [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
+  ui_print "- Installing companion app..."
+  if pm install -r "$MODPATH/xiaomi15-airdrop.apk" >/dev/null 2>&1; then
+    ui_print "- Companion app installed"
+  else
+    ui_print "- Companion app install deferred to next boot"
+  fi
+fi
+
+ui_print "- Installed. The Wi-Fi driver is NOT swapped at boot by default."
+ui_print "- Grant root to the 'AirDrop' app in KernelSU when asked."
+ui_print "- First test (recommended): su -c /data/adb/modules/xiaomi15-airdrop/bin/airdropctl test-stock-cycle"

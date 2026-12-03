@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Lightweight supervisor & state/event daemon for Razr 60 Ultra Native AirDrop.
+# Lightweight supervisor & state/event daemon for Xiaomi 15 (dada) Native AirDrop.
 # Started in background by Magisk/KernelSU service.sh.
 #
 # Responsibilities:
@@ -10,31 +10,30 @@
 #    and broadcasts ACTION_INCOMING_REQUEST to the app.
 # 3. Enforces an iOS-style 10-minute (600s) idle auto-off timer while discoverable
 #    so awdlmon0 never stays up indefinitely blocking new WPA2 Wi-Fi joins.
-# 4. Watches /data/local/tmp/awdl/ipc/*.req (and legacy cmd.req) for rootless IPC
-#    and executes whitelisted airdropctl commands cleanly.
+# 4. (Removed in the hardened build) The world-writable rootless IPC directory is gone:
+#    the companion app talks to airdropctl through KernelSU "su" instead, so no
+#    unprivileged app can send commands to this root daemon.
 
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CTL="${CTL:-$SCRIPT_DIR/airdropctl}"
 RUN_DIR="${RUN_DIR:-/data/local/tmp/awdl}"
-IPC_DIR="$RUN_DIR/ipc"
 PID_FILE="$RUN_DIR/airdropd.pid"
 STATE_FILE="$RUN_DIR/state.json"
 PENDING_FILE="$RUN_DIR/pending.txt"
 RX_LOG="$RUN_DIR/receive.log"
 RX_PID_FILE="$RUN_DIR/receive.pid"
-CMD_REQ="$RUN_DIR/cmd.req"
-CMD_RESP="$RUN_DIR/cmd.resp"
 # Peer list cache written by `airdropctl start` (owly --peers-file); default keeps
 # `set -u` happy when airdropd is started by service.sh without an exported env.
 PEERS_FILE="${PEERS_FILE:-$RUN_DIR/peers.txt}"
 DISCOVERABLE_TIMEOUT_SECS="${DISCOVERABLE_TIMEOUT_SECS:-600}"
 PEER_NAMES_FILE="$RUN_DIR/peer_names.tsv"
 
-mkdir -p "$RUN_DIR" "$IPC_DIR"
-chmod 0755 "$RUN_DIR" 2>/dev/null || true
-chmod 0777 "$IPC_DIR" 2>/dev/null || true
+mkdir -p "$RUN_DIR"
+chmod 0700 "$RUN_DIR" 2>/dev/null || true
+# Remove any IPC directory left behind by older (insecure) versions.
+rm -rf "$RUN_DIR/ipc" "$RUN_DIR/cmd.req" "$RUN_DIR/cmd.resp" 2>/dev/null || true
 
 # Ensure single instance
 if [ -f "$PID_FILE" ]; then
@@ -177,7 +176,7 @@ check_auto_off() {
 
 resolve_download_dir() {
   dl_dir="/sdcard/Download/AirDrop"
-  for cfg in /data/adb/razr-airdrop/config.env "$RUN_DIR/config/config.env"; do
+  for cfg in /data/adb/xiaomi15-airdrop/config.env /data/adb/razr-airdrop/config.env "$RUN_DIR/config/config.env"; do
     if [ -f "$cfg" ]; then
       cfg_dir="$( ( . "$cfg" 2>/dev/null; printf '%s' "${DOWNLOAD_DIR:-}" ) )"
       [ -n "$cfg_dir" ] && dl_dir="$cfg_dir"
@@ -558,87 +557,9 @@ check_incoming_prompt() {
   fi
 }
 
-dispatch_ctl_line() {
-  req="$1"
-  out_file="$2"
-  rc_file="$3"
-  rc=0
-  case "$req" in
-    status|toggle|stop|accept|decline|ensure-radio|release-radio|logs)
-      "$CTL" "$req" > "$out_file" 2>&1 || rc=$?
-      ;;
-    load|load\ --force)
-      if [ "$req" = "load --force" ]; then
-        "$CTL" load --force > "$out_file" 2>&1 || rc=$?
-      else
-        "$CTL" load > "$out_file" 2>&1 || rc=$?
-      fi
-      ;;
-    start\ ask|start\ auto|start\ send-only)
-      mode="${req#start }"
-      "$CTL" start "$mode" > "$out_file" 2>&1 || rc=$?
-      ;;
-    set-mode\ off|set-mode\ ask|set-mode\ auto)
-      mode="${req#set-mode }"
-      "$CTL" set-mode "$mode" > "$out_file" 2>&1 || rc=$?
-      ;;
-    browse|browse\ *|set-config\ *|send\ *)
-      # Safe shell-quoted subcommands from AirDropController
-      sh -c "exec \"$CTL\" $req" > "$out_file" 2>&1 || rc=$?
-      ;;
-    *)
-      printf '{"error":"unsupported ipc command"}\n' > "$out_file"
-      rc=2
-      ;;
-  esac
-  # Keep auto-off timer aligned with explicit user commands
-  case "$req" in
-    start\ ask|start\ auto|set-mode\ ask|set-mode\ auto|accept|decline)
-      update_now_secs
-      discoverable_since="$NOW_SECS"
-      auto_off_rx_bytes="$(file_byte_size "$RX_LOG")"
-      ;;
-    stop|set-mode\ off)
-      discoverable_since=0
-      last_rx_pid=""
-      auto_off_rx_bytes=0
-      last_prompt_key=""
-      last_auto_offer_key=""
-      _xfer_active=0
-      _xfer_last_pct=-1
-      ;;
-  esac
-  if [ -n "$rc_file" ]; then
-    printf '%s\n' "$rc" > "$rc_file"
-    chmod 0644 "$rc_file" 2>/dev/null || true
-  fi
-  chmod 0644 "$out_file" 2>/dev/null || true
-}
-
-process_cmd_queue() {
-  # Legacy single-file IPC
-  if [ -f "$CMD_REQ" ]; then
-    req="$(cat "$CMD_REQ" 2>/dev/null)"
-    rm -f "$CMD_REQ"
-    dispatch_ctl_line "$req" "$CMD_RESP.tmp" ""
-    mv -f "$CMD_RESP.tmp" "$CMD_RESP"
-  fi
-  # Per-request rootless app IPC in $IPC_DIR/*.req
-  for req_file in "$IPC_DIR"/*.req; do
-    [ -f "$req_file" ] || continue
-    base="${req_file%.req}"
-    req="$(cat "$req_file" 2>/dev/null)"
-    rm -f "$req_file"
-    dispatch_ctl_line "$req" "${base}.resp.tmp" "${base}.rc.tmp"
-    mv -f "${base}.rc.tmp" "${base}.rc"
-    mv -f "${base}.resp.tmp" "${base}.resp"
-  done
-}
-
 echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] started pid=$$ (auto-off=${DISCOVERABLE_TIMEOUT_SECS}s)"
 tick=0
 while true; do
-  process_cmd_queue
   # Refresh state.json every ~2 seconds (10 * 0.2s)
   if [ $((tick % 10)) -eq 0 ]; then
     "$CTL" status >/dev/null 2>&1 || true
