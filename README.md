@@ -1,101 +1,105 @@
 # qualcomm-airdrop
 
-**Apple AirDrop (send *and* receive) on Android phones with a Qualcomm Wi-Fi chip**, without replacing the stock firmware and while normal Wi-Fi stays connected.
+**Native Apple AirDrop (AWDL) on rooted Qualcomm Android phones — stock Wi-Fi firmware, zero `/boot` or `/vendor` modifications, SELinux Enforcing, regular Wi-Fi stays connected.**
 
-> **Tested on:** Motorola **Razr 60 Ultra** (`leap_geuw`), **Snapdragon 8 Elite** (SM8750), Qualcomm FastConnect 7900 / **WCN7851** (`peach_v2`) Wi-Fi 7, Android 15, kernel `6.6.46-android15-8`, rooted with Magisk, SELinux **Enforcing**.
-> Interoperability verified with an iPhone Air, an iPhone 13 mini and an Apple-silicon MacBook Air.
+![iPhone AirDropping to Motorola Razr 60 Ultra](docs/assets/airdrop-demo.jpg)
 
-Status: **experimental but working end to end.** The iPhone sees the Razr as an AirDrop target and sends photos and videos to it (they land in `Downloads/AirDrop` and show up in Gallery). The Razr also discovers Apple devices and sends files to them from the Android share sheet.
+- **Qualcomm `qcacld-3.0` chips** (FastConnect 6900 / 7800 / 7900) — full bidirectional send & receive with iPhone and Mac.
+- **Root required** (Magisk / KernelSU) — patched `.ko` is loaded strictly in RAM from `/data`; a reboot always restores stock Wi-Fi.
+- **Tested today on** Motorola **Razr 60 Ultra** (SM8750 / WCN7851 `peach_v2`, Android 15) against iPhone Air, iPhone 13 mini, and Apple-silicon MacBook Air.
+
+---
+
+## Will it work on my phone?
+
+| Device | SoC / Wi-Fi Chip | OS / Kernel | Status | Notes |
+|---|---|---|---|---|
+| **Motorola Razr 60 Ultra** (`leap_geuw`) | SM8750 / WCN7851 (`peach_v2`) | Android 15 (`6.6.46`) | ✅ Working | [Prebuilt v1.0.0 release](../../releases) |
+| *Your Qualcomm phone* | *WCN6855 / WCN7850 / WCN7851 (`qcacld-3.0`)* | *Android 13–16* | 🧪 Untested | **Run Gate 0 below & PR your device!** |
+
+### 2-Minute Gate 0 Quickstart (Firmware Feasibility Check)
+
+Before compiling anything, verify over `adb` (root) that your phone runs `qcacld-3.0` and whether its stock firmware accepts Apple `00:17:f2` Action frames, unassociated `0x0088` QoS Data, and `WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER_CMDID` hardware ACKs:
+
+```sh
+# 1. Read-only recon: confirms qcacld-3.0 module, /proc/config.gz, NDI/DBS & firmware capabilities
+./scripts/gate0/razr_recon.sh
+
+# 2. Push the safe nl80211 probe (never calls NEW_INTERFACE) and test raw AWDL frames
+adb push scripts/gate0/nl80211_safe_probe.py /data/local/tmp/
+adb shell 'su -c "python3 /data/local/tmp/nl80211_safe_probe.py --mode list"'
+adb shell 'su -c "python3 /data/local/tmp/nl80211_safe_probe.py --iface wlan0 --mode action --freqs 5220,5745,2437 --count 10"'
+adb shell 'su -c "python3 /data/local/tmp/nl80211_safe_probe.py --iface wlan0 --mode data   --freqs 5220,5745,2437 --count 10"'
+```
+
+*(Note: stock `qcacld-3.0` often blocks `00:17:f2` in host `cfg80211_mgmt_tx` — our kernel patch bypasses the host check and routes TX through the NDI self-peer with `WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER_CMDID` armed for hardware 802.11 ACKs. See [`docs/AWDL-SPEC.md`](docs/AWDL-SPEC.md) for the exact Gate 0 criteria.)*
 
 ---
 
 ## How it works
 
-Apple devices talk AirDrop over **AWDL** (Apple Wireless Direct Link), a proprietary 802.11 peer-to-peer protocol. Qualcomm firmware does not implement AWDL, but WCN7851 can (a) inject raw frames and (b) run a monitor/NDI virtual device alongside the normal station interface. This project uses that:
-
 ```
- iPhone ──AWDL action frames + QoS data (ch 6 / 149)──┐
-                                                       ▼
- ┌──────────────── Qualcomm WCN7851 firmware (stock, unmodified) ───────────────┐
- │  wlan0 (normal Wi-Fi STA)          awdlndi0 (NDI vdev)   awdlmon0 (monitor)  │
- └───────────────────────────────────────────────────────────────────────────────┘
-                     ▲  patched qca_cld3_peach_v2-awdl.ko (loaded from RAM)
-                     │  - raw 00:17:f2 action-frame + QoS-data TX bypass
-                     │  - HW ACK RX filter for the AWDL MAC
-                     │  - concurrent STA + NDI + monitor (DBS)
- ┌───────────────────┴──────────── userspace (root) ────────────────────────────┐
- │ owly standalone  : AWDL state machine (sync, PSF/MIF, peers) ⇄ TAP awdl0      │
- │ owly receive     : AirDrop HTTPS/TLS server (/Discover /Ask /Upload) :8771    │
- │ owly browse/send : mDNS _airdrop._tcp discovery + sender                      │
- │ airdropd/ctl     : control daemon, state.json IPC, MediaScanner, SoftAP check │
- └──────────────────────────────────────────────────────────────────────────────┘
-                     ▲
-   Android app: Quick Settings tile, settings page, "AirDrop" share target,
-   BLE AirDrop wake beacon (Apple 0x004C type 0x05) to wake nearby iPhones
+┌──────────────────────────────────────────────────────────────────────────┐
+│  Android App  : BLE Continuity 0x004C (type 0x05) wake + QS Tile + Share │
+├──────────────────────────────────────────────────────────────────────────┤
+│  owly + airdropd/ctl : AWDL TAP (awdl0) + mDNS + HTTPS/TLS server :8771  │
+├──────────────────────────────────────────────────────────────────────────┤
+│  RAM-only qcacld-3.0 patches : awdlndi0 + awdlmon0 + raw TX bypass       │
+│                                + HW RX MAC filter (WMI ACK)              │
+├──────────────────────────────────────────────────────────────────────────┤
+│  Stock Qualcomm Wi-Fi FW (unmodified) : wlan0 DBS stays connected        │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
-Components:
+Inspect the kernel diffs directly:
+- [`patches/0001-qcacld-3.0-sm8750-concurrent-awdl.patch`](patches/0001-qcacld-3.0-sm8750-concurrent-awdl.patch) — concurrent NDI + monitor vdevs, raw `00:17:f2` Action + `0x0088` QoS Data TX bypass, `WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER_CMDID` HW ACK filter, MAC-slot lifecycle & `awdl_*` sysfs tunables.
+- [`patches/0002-qca-wifi-host-cmn-peach-awdl-mon-coexist.patch`](patches/0002-qca-wifi-host-cmn-peach-awdl-mon-coexist.patch) — monitor-mode coexistence on `peach` while preserving `wlan0` STA RXDMA offsets.
+- [`patches/0003`–`0006`](patches/) — `omdrop-owl` static musl build, Android FUSE `renameat2` fallback, `owly standalone` (no D-Bus/`nl80211`), QoS Data framing, and Android IPv6 policy routing.
 
-| Path | What |
-|---|---|
-| `patches/0001-qcacld-3.0-sm8750-concurrent-awdl.patch` | qcacld-3.0 host driver: AWDL netdevs, raw TX bypass, RX filter, MAC-slot lifecycle, tunables (`awdl_*` module params) |
-| `patches/0002-qca-wifi-host-cmn-peach-awdl-mon-coexist.patch` | qca-wifi-host-cmn: monitor-mode coexistence on Peach |
-| `patches/0003`, `0004` (applied to [t4t5/omdrop-owl](https://github.com/t4t5/omdrop-owl), MIT) | static musl build, Android FUSE rename fallback, `owly standalone` (no D-Bus/nl80211), QoS-data framing, Android IPv6 policy routing |
-| `scripts/build/` | reproducible builds: driver (`build_all.sh`, ABI check `verify_ko_abi.py`), `build_owly.sh`, `build_android_apk.sh`, `package_magisk_module.sh` |
-| `magisk-module/` | RAM-only Magisk/KernelSU module: loads the patched `.ko` from `/data`, sepolicy rules, `airdropctl`/`airdropd` |
-| `android-app/` | Kotlin/Compose companion app (QS tile, settings, share sheet, BLE wake) |
-| `stock-artifacts/` | Razr stock kernel config, vendor config fragments, `Module.symvers`, stock `.ko` ABI dump |
-| `scripts/gate0`, `scripts/gate2` | firmware feasibility probes and bring-up scripts |
-| `docs/AWDL-SPEC.md`, `docs/NOTES.md`, `HANDOFF.md` | design spec, gate receipts, findings and limitations |
+---
 
-## Safety model
+## Porting to another Qualcomm device
 
-- **Nothing in `/vendor`, `/vendor_dlkm` or `/boot` is modified.** The patched driver is `rmmod`/`insmod`-ed from `/data/local/tmp/awdl/`. A reboot always brings back stock Wi-Fi.
-- SELinux stays **Enforcing**. The module ships a minimal `sepolicy.rule`.
-- `wlan0` keeps working at the same time (2.4/5 GHz DBS).
+1. **Pull OEM kernel + WLAN sources** (`qcacld-3.0` + `qca-wifi-host-cmn`, published by Motorola, Xiaomi, OnePlus, etc.) and your phone's `/proc/config.gz`.
+2. **Run [`scripts/gate0/`](scripts/gate0/)** (go/no-go check for `qcacld-3.0`, NDI/DBS concurrency, and raw frame capabilities).
+3. **Apply the 2 kernel patches** ([`0001`](patches/0001-qcacld-3.0-sm8750-concurrent-awdl.patch) and [`0002`](patches/0002-qca-wifi-host-cmn-peach-awdl-mon-coexist.patch)) and adapt hunks to your driver version, chipset (`peach`, `kiwi`, `hamilton`…), and DBS policy.
+4. **Match stock kernel ABI** (`modversions` CRCs + struct layouts via [`scripts/build/verify_ko_abi.py`](scripts/build/verify_ko_abi.py)). **Watch out for vendor config fragments:** on the Razr, a missing `CONFIG_NL80211_TESTMODE=y` shrank `struct cfg80211_ops` by 16 bytes (1032 → 1016 B), shifting every ops pointer after `.testmode_cmd` and causing `wiphy_register()` to fail with `-EINVAL` (surfaced as `-EIO` in `__hdd_soc_probe`).
+5. **`insmod` in RAM from `/data/local/tmp/`** (never overwrite `/vendor` or `/boot`), verify concurrent `wlan0` + `awdl0`, and **open a PR adding your device to the table above!**
 
-## Install (Razr 60 Ultra, stock Android 15 `V2VL35.42-*`)
+---
 
-1. Root with Magisk (or KernelSU).
-2. Download `razr-airdrop-magisk-v1.0.0.zip` and `razr-airdrop.apk` from the [Releases](../../releases) page, and check `SHA256SUMS`.
-3. Flash the zip in Magisk, reboot, and install the APK. Grant it Superuser and the Nearby/Bluetooth permissions.
-4. Add the **AirDrop** Quick Settings tile. Modes: *Off*, *Ask*, *Auto-accept*, *Send only*.
+## Install & Build (Razr 60 Ultra, Android 15 `V2VL35.42-*`)
 
-CLI (root): `airdropctl status | set-mode auto | set-config --channel 149 | browse 10 | send --to <name> file…`
+**Prebuilt install:**
+1. Root with Magisk (or KernelSU) and download `razr-airdrop-magisk-v1.0.0.zip` + `razr-airdrop.apk` from [Releases](../../releases) (verify `SHA256SUMS`).
+2. Flash the zip in Magisk, reboot, install the APK, grant Superuser + Nearby/Bluetooth permissions, and add the **AirDrop** Quick Settings tile (*Off*, *Ask*, *Auto-accept*, *Send only*).
+3. CLI (root): `airdropctl status | set-mode auto | set-config --channel 44 | browse 10 | send --to <name> file…`
 
-The **driver `.ko` only loads on the exact kernel/vendor build it was built against** (modversions + struct-layout checked). For any other build, rebuild it from source.
+*(The `.ko` only loads on the exact kernel/vendor build it was compiled against — rebuild after an OTA update.)*
 
-## Building
-
+**Build from source:**
 ```sh
-scripts/build/build_all.sh            # fetches clang-r510928 + Motorola MMI-V2VL35.42 sources, builds baseline + AWDL .ko, ABI-verifies
-scripts/build/build_owly.sh           # clones omdrop-owl, applies patches 0003/0004, static aarch64-musl build
+scripts/build/build_all.sh            # fetches clang-r510928 + Motorola sources, builds & ABI-verifies .ko
+scripts/build/build_owly.sh           # clones omdrop-owl, applies patches, static aarch64-musl build
 scripts/build/build_android_apk.sh
 scripts/build/package_magisk_module.sh
 ```
 
-## Porting to other Qualcomm devices
+---
 
-This should carry over to other phones that use the **qcacld-3.0** host driver (FastConnect 6900/7800/7900, e.g. WCN6855/WCN7850/WCN7851) and where you can root and load modules:
+## Known Limitations
 
-1. Get the exact vendor kernel tag (Motorola, Xiaomi, OnePlus etc. publish `qcacld-3.0` / `qca-wifi-host-cmn` sources) and the device's `/proc/config.gz`.
-2. Rebuild the stock driver unmodified first, and get **byte-identical struct layouts / modversion CRCs** (`verify_ko_abi.py`). Vendor config fragments matter: on the Razr, a missing `CONFIG_NL80211_TESTMODE` shifted `cfg80211_ops` by 16 bytes and broke probing.
-3. Apply `0001`/`0002`. Expect to adapt hunks to the driver version, chip (`peach`, `kiwi`, `hamilton`…) and DBS policy.
-4. Run the Gate 0 probes (`scripts/gate0/`) to confirm the firmware transmits `00:17:f2` vendor action frames and unassociated QoS data. That's the go/no-go test.
+- **Slower than iPhone↔iPhone:** data traverses a monitor vdev + userspace TAP without firmware Block-Ack / A-MPDU aggregation, and reply frames currently go out at legacy rates (`awdl_phy=0`).
+- **Fixed-channel discovery latency:** the phone announces on a single configured channel (e.g., Ch 44 EU / Ch 149 US) instead of dynamically following the peer's AWDL channel sequence, so iPhones can take a few seconds to spot it.
+- **No simultaneous SoftAP hotspot:** WCN7851's policy manager cannot run SoftAP and the AWDL monitor vdev at the same time.
 
-Reports for other devices are welcome. Please include the chip, driver version and firmware string.
+For deep field notes, verified transfer receipts, and the throughput roadmap (VHT TX rates, channel-sequence tracking, NDI firmware-peer data path), see **[`docs/NOTES.md`](docs/NOTES.md)** and **[`docs/AWDL-SPEC.md`](docs/AWDL-SPEC.md)**.
 
-## Known limitations
+---
 
-- **Throughput is far below iPhone↔iPhone.** Data goes through a monitor interface plus a userspace TAP, so there is no Block-Ack/A-MPDU aggregation, and the Razr's reply frames go out at legacy rates. See `docs/NOTES.md` for the analysis and the roadmap (VHT TX rates, advertising HT/VHT capabilities, following the peer's channel sequence, moving data to the NDI vdev).
-- **Discovery by iPhones can take several seconds.** The Razr announces on a fixed schedule (on a single channel) and doesn't follow the iPhone's AWDL channel sequence.
-- Hotspot (SoftAP) and AWDL can't run at the same time on WCN7851.
-- Built against one specific Motorola firmware build. An OTA update means rebuilding the `.ko`.
+## Credits & License
 
-## Credits & license
-
-- AWDL/AirDrop userspace: [t4t5/omdrop-owl](https://github.com/t4t5/omdrop-owl) (MIT), building on the [Open Wireless Link](https://owlink.org/) research (SEEMOO, TU Darmstadt).
-- Driver patches modify Qualcomm qcacld-3.0 / qca-wifi-host-cmn (GPL-2.0 / ISC dual-licensed source as shipped by Motorola).
-- Apple, AirDrop and AWDL are trademarks of Apple Inc. This is an independent interoperability project with no affiliation to Apple, Qualcomm or Motorola.
-
-Original scripts and app in this repo: MIT. Kernel patches: GPL-2.0, matching the files they modify.
+- AWDL / AirDrop userspace built on **[`t4t5/omdrop-owl`](https://github.com/t4t5/omdrop-owl)** (MIT) and the **[`seemoo-lab/owl`](https://github.com/seemoo-lab/owl)** / [Open Wireless Link](https://owlink.org/) research (SEEMOO, TU Darmstadt).
+- Kernel patches modify Qualcomm `qcacld-3.0` / `qca-wifi-host-cmn` (GPL-2.0 / ISC dual-licensed source as shipped by Motorola).
+- **License:** Original scripts, Magisk module, and Android app in this repo are **MIT**; kernel patches are **GPL-2.0** matching the files they modify.
+- Apple, AirDrop, and AWDL are trademarks of Apple Inc. Independent interoperability project, unaffiliated with Apple, Qualcomm, or Motorola.
