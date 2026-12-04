@@ -232,6 +232,10 @@ check_rx_status() {
 
   _tok="$(printf '%s' "$_line" | cut -f1)"
   _stage="$(printf '%s' "$_line" | cut -f2)"
+  case "$_stage" in
+    preparing|asking|sending) tx_active=1 ;;
+    *) tx_active=0 ;;
+  esac
   _done="$(num "$(printf '%s' "$_line" | cut -f3)")"
   _total="$(num "$(printf '%s' "$_line" | cut -f4)")"
   _peer="$(printf '%s' "$_line" | cut -f5)"
@@ -328,6 +332,7 @@ check_rx_status() {
 
 # ── Send status (tx_status.tsv) ───────────────────────────────────────────────
 last_tx_line=""
+tx_active=0
 tx_last_pct=-2
 tx_last_bcast=0
 
@@ -340,6 +345,10 @@ check_tx_status() {
   last_tx_line="$_line"
 
   _stage="$(printf '%s' "$_line" | cut -f2)"
+  case "$_stage" in
+    preparing|asking|sending) tx_active=1 ;;
+    *) tx_active=0 ;;
+  esac
   _done="$(num "$(printf '%s' "$_line" | cut -f3)")"
   _total="$(num "$(printf '%s' "$_line" | cut -f4)")"
   _peer="$(printf '%s' "$_line" | cut -f5)"
@@ -404,17 +413,42 @@ check_auto_off() {
 [ -f "$TX_STATUS" ] && IFS= read -r last_tx_line < "$TX_STATUS" 2>/dev/null
 case "$last_rx_line" in *"${TAB}asking${TAB}"*) ;; *) rm -f "$PENDING_FILE" ;; esac
 
+idle_sig() {
+  _drv=0
+  [ -e /sys/module/qca_cld3_peach_v2/parameters/awdl_enable ] && _drv=1
+  _en=0
+  [ -r /sys/module/qca_cld3_peach_v2/parameters/awdl_status ] &&
+    grep -q 'enabled=1' /sys/module/qca_cld3_peach_v2/parameters/awdl_status 2>/dev/null && _en=1
+  _st=0; [ -f "$RUN_DIR/standalone.pid" ] && _st=1
+  _rx=0; [ -f "$RX_PID_FILE" ] && _rx=1
+  _pe=0; [ -f "$PEERS_FILE" ] && _pe=1
+  _er=0; [ -f "$RUN_DIR/last_error.txt" ] && _er=1
+  printf '%s:%s:%s:%s:%s:%s' "$_drv" "$_en" "$_st" "$_rx" "$_pe" "$_er"
+}
+
 log "started pid=$$ (auto-off=${DISCOVERABLE_TIMEOUT_SECS}s)"
 tick=0
+last_idle_sig=""
 while true; do
   check_rx_status
   check_tx_status
-  if [ $((tick % 10)) -eq 0 ]; then
-    refresh_state
+  if [ "$rx_active" = "1" ] || [ "$tx_active" = "1" ] ||
+     [ -f "$RUN_DIR/standalone.pid" ] || [ -f "$RX_PID_FILE" ] || [ -f "$PENDING_FILE" ]; then
+    if [ $((tick % 10)) -eq 0 ]; then
+      refresh_state
+    fi
+    if [ $((tick % 5)) -eq 0 ]; then
+      check_auto_off
+    fi
+    tick=$((tick + 1))
+    sleep 0.25
+  else
+    _sig="$(idle_sig)"
+    if [ "$_sig" != "$last_idle_sig" ] || [ $((tick % 30)) -eq 0 ]; then
+      last_idle_sig="$_sig"
+      refresh_state
+    fi
+    tick=$((tick + 1))
+    sleep 2
   fi
-  if [ $((tick % 5)) -eq 0 ]; then
-    check_auto_off
-  fi
-  tick=$((tick + 1))
-  sleep 0.25
 done

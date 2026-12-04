@@ -49,6 +49,23 @@ set_perm "$MODPATH/bin/owly" 0 0 0755
 set_perm "$MODPATH/bin/airdropctl" 0 0 0755
 set_perm "$MODPATH/bin/airdropd" 0 0 0755
 
+TARGET_CTL="/data/adb/modules/xiaomi15-airdrop/bin/airdropctl"
+if [ -d /data/adb/ksu/bin ]; then
+  ln -sfn "$TARGET_CTL" /data/adb/ksu/bin/airdropctl
+  ui_print "- CLI installed: /data/adb/ksu/bin/airdropctl"
+elif [ -d /data/adb/ap/bin ]; then
+  ln -sfn "$TARGET_CTL" /data/adb/ap/bin/airdropctl
+  ui_print "- CLI installed: /data/adb/ap/bin/airdropctl"
+else
+  mkdir -p "$MODPATH/system/bin"
+  cat > "$MODPATH/system/bin/airdropctl" <<EOF
+#!/system/bin/sh
+exec "$TARGET_CTL" "\$@"
+EOF
+  set_perm_recursive "$MODPATH/system" 0 0 0755 0755
+  ui_print "- CLI wrapper installed: /system/bin/airdropctl"
+fi
+
 mkdir -p /data/adb/xiaomi15-airdrop
 chmod 0700 /data/adb/xiaomi15-airdrop
 # Never carry over auto-load settings from older installs: start safe.
@@ -84,4 +101,4 @@ fi
 
 ui_print "- Installed. The Wi-Fi driver is NOT swapped at boot by default."
 ui_print "- Grant root to the 'AirDrop' app in KernelSU when asked."
-ui_print "- First test (recommended): su -c /data/adb/modules/xiaomi15-airdrop/bin/airdropctl test-stock-cycle"
+ui_print "- Terminal CLI (as root): su -c 'airdropctl status' (or 'airdropctl help')"

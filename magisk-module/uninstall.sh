@@ -11,4 +11,5 @@ if [ -f /data/local/tmp/awdl/airdropd.pid ]; then
   kill "$(cat /data/local/tmp/awdl/airdropd.pid 2>/dev/null)" 2>/dev/null || true
 fi
 
+rm -f /data/adb/ksu/bin/airdropctl /data/adb/ap/bin/airdropctl 2>/dev/null || true
 rm -rf /data/local/tmp/awdl

@@ -51,6 +51,13 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
+    private val showHistory = mutableStateOf(false)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(AirDropIsland.EXTRA_OPEN_HISTORY, false)) showHistory.value = true
+    }
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -63,6 +70,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AirDropController.attach(applicationContext)
+        HistoryStore.load(applicationContext)
+        if (intent?.getBooleanExtra(AirDropIsland.EXTRA_OPEN_HISTORY, false) == true) showHistory.value = true
 
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode =
@@ -87,22 +97,7 @@ class MainActivity : ComponentActivity() {
             permissionLauncher.launch(missingPermissions.toTypedArray())
         }
 
-        // Prompt for SYSTEM_ALERT_WINDOW (overlay) if not yet granted
-        if (!Settings.canDrawOverlays(this)) {
-            Toast.makeText(
-                this,
-                "Grant 'Display over other apps' permission for the Dynamic Island AirDrop pill",
-                Toast.LENGTH_LONG,
-            ).show()
-            runCatching {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName"),
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
-            }
-        }
+        AirDropIsland.ensureChannels(applicationContext)
 
         setContent {
             val useDark = isSystemInDarkTheme()
@@ -122,7 +117,17 @@ class MainActivity : ComponentActivity() {
             }
 
             RazrAirDropTheme(darkTheme = useDark) {
-                AirDropSettingsScreen(onRequestAddTile = { requestAddQuickSettingsTile() })
+                if (showHistory.value) {
+                    val dir = AirDropController.stateFlow.collectAsState().value?.downloadDir
+                        ?: AirDropController.readCachedState(Long.MAX_VALUE)?.downloadDir
+                        ?: "/sdcard/Download/AirDrop"
+                    HistoryScreen(downloadDir = dir, onBack = { showHistory.value = false })
+                } else {
+                    AirDropSettingsScreen(
+                        onRequestAddTile = { requestAddQuickSettingsTile() },
+                        onOpenHistory = { showHistory.value = true },
+                    )
+                }
             }
         }
     }
@@ -153,12 +158,13 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AirDropSettingsScreen(
     onRequestAddTile: () -> Unit,
+    onOpenHistory: () -> Unit,
 ) {
     val palette = LocalOrbPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val initialCached = remember { AirDropController.readCachedState() }
+    val initialCached = remember { AirDropController.readCachedState(Long.MAX_VALUE) }
     var state by remember { mutableStateOf(initialCached ?: AirDropState()) }
     var busy by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
@@ -169,7 +175,11 @@ private fun AirDropSettingsScreen(
     var dirInput by remember { mutableStateOf(state.downloadDir) }
     var dirDisplayInput by remember { mutableStateOf(formatFriendlyStoragePath(state.downloadDir)) }
     var channelInput by remember { mutableIntStateOf(state.channel) }
+    var speedInput by remember { mutableStateOf(state.speedProfile) }
     var autoStartInput by remember { mutableStateOf(state.autoStart) }
+    var restoreOnOffInput by remember { mutableStateOf(state.restoreOnOff) }
+    var convertLivePhotosInput by remember { mutableStateOf(MotionPhotoConverter.isEnabled(context)) }
+    var sendLivePhotosInput by remember { mutableStateOf(LivePhotoEncoder.isEnabled(context)) }
     var configDirty by remember { mutableStateOf(false) }
 
     var showLogsSheet by remember { mutableStateOf(false) }
@@ -181,7 +191,9 @@ private fun AirDropSettingsScreen(
             dirInput = s.downloadDir
             dirDisplayInput = formatFriendlyStoragePath(s.downloadDir)
             channelInput = s.channel
+            speedInput = s.speedProfile
             autoStartInput = s.autoStart
+            restoreOnOffInput = s.restoreOnOff
         }
     }
 
@@ -199,11 +211,18 @@ private fun AirDropSettingsScreen(
         val initial = AirDropController.getStatus()
         applyState(initial)
         while (true) {
-            delay(3500)
+            delay(4000)
             if (!busy && !scanning) {
                 val fresh = AirDropController.readCachedState() ?: AirDropController.getStatus()
                 applyState(fresh)
             }
+        }
+    }
+
+    // Instant updates pushed by airdropd (state broadcasts) and other screens/tile.
+    LaunchedEffect(Unit) {
+        AirDropController.stateFlow.collect { s ->
+            if (s != null && !busy) applyState(s)
         }
     }
 
@@ -279,6 +298,13 @@ private fun AirDropSettingsScreen(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    IconButton(onClick = onOpenHistory) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = "Transfer history",
+                            tint = palette.fgMuted,
+                        )
+                    }
                     IconButton(
                         onClick = {
                             scope.launch {
@@ -337,7 +363,7 @@ private fun AirDropSettingsScreen(
                             Text(
                                 text = when {
                                     !state.rootAvailable -> "Grant su permission in Magisk / KernelSU"
-                                    !state.moduleInstalled -> "Flash razr-airdrop-magisk zip and reboot"
+                                    !state.moduleInstalled -> "Flash xiaomi15-dada-airdrop-magisk zip and reboot"
                                     state.discoverable -> "${state.deviceName} · ${state.mode.label}"
                                     else -> "AWDL radio idle · Wi-Fi unaffected"
                                 },
@@ -710,6 +736,32 @@ private fun AirDropSettingsScreen(
                             }
                         }
 
+                        // AWDL transfer speed profile
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Transfer Speed",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.fgMuted,
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                listOf(
+                                    "max" to "Max (65 Mbps)",
+                                    "fast" to "Long range (39 Mbps)",
+                                    "compatible" to "Compatible (6 Mbps, slow)",
+                                ).forEach { (id, label) ->
+                                    FilterChip(
+                                        selected = speedInput == id,
+                                        onClick = { speedInput = id; configDirty = true },
+                                        label = { Text(label, fontSize = 12.sp) },
+                                    )
+                                }
+                            }
+                        }
+
                         // Auto-start on boot
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -734,6 +786,94 @@ private fun AirDropSettingsScreen(
                             )
                         }
 
+                        // Auto-restore stock driver when AirDrop turns Off
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto-restore stock driver",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.fgStrong,
+                                )
+                                Text(
+                                    text = "Swap back to stock Wi-Fi KO when Off (~3s reconnect)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.fgMuted,
+                                )
+                            }
+                            Switch(
+                                checked = restoreOnOffInput,
+                                onCheckedChange = { restoreOnOffInput = it; configDirty = true },
+                            )
+                        }
+
+                        // Convert received iPhone Live Photos -> Xiaomi Motion Photos
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Convert iPhone Live Photos",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.fgStrong,
+                                )
+                                Text(
+                                    text = "Pack Live Photo pairs into Xiaomi Motion Photos (MVIMG)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.fgMuted,
+                                )
+                            }
+                            Switch(
+                                checked = convertLivePhotosInput,
+                                onCheckedChange = { enabled ->
+                                    convertLivePhotosInput = enabled
+                                    MotionPhotoConverter.setEnabled(context, enabled)
+                                    feedback = if (enabled) {
+                                        "Live Photos will convert to Motion Photos"
+                                    } else {
+                                        "Live Photo conversion disabled"
+                                    }
+                                },
+                            )
+                        }
+
+                        // Convert outgoing Xiaomi Motion Photos -> Apple Live Photos (.pvt)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Send Motion Photos as Live Photos",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.fgStrong,
+                                )
+                                Text(
+                                    text = "Convert Xiaomi MVIMG files to Apple Live Photo (.pvt) on send",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.fgMuted,
+                                )
+                            }
+                            Switch(
+                                checked = sendLivePhotosInput,
+                                onCheckedChange = { enabled ->
+                                    sendLivePhotosInput = enabled
+                                    LivePhotoEncoder.setEnabled(context, enabled)
+                                    feedback = if (enabled) {
+                                        "Motion Photos will send as Apple Live Photos"
+                                    } else {
+                                        "Motion Photos will send as plain JPEG"
+                                    }
+                                },
+                            )
+                        }
+
                         if (configDirty) {
                             Button(
                                 onClick = {
@@ -744,7 +884,9 @@ private fun AirDropSettingsScreen(
                                                 deviceName = nameInput,
                                                 downloadDir = dirInput,
                                                 channel = channelInput,
+                                                speedProfile = speedInput,
                                                 autoStart = autoStartInput,
+                                                restoreOnOff = restoreOnOffInput,
                                                 context = context,
                                             ),
                                             syncInputs = false,
@@ -769,14 +911,89 @@ private fun AirDropSettingsScreen(
                 }
             }
 
-            // Quick Actions
+            // Quick Actions & Driver Swap (no reboot needed)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (state.driverLoaded) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                feedback = "Restoring stock Wi-Fi driver (no reboot)…"
+                                val s = AirDropController.unloadDriver()
+                                applyState(s, syncInputs = false)
+                                feedback = if (!s.driverLoaded) "Stock Wi-Fi driver restored in RAM" else s.lastError
+                                busy = false
+                            }
+                        },
+                        enabled = !busy && state.moduleInstalled,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, palette.border),
+                    ) {
+                        Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Restore Stock KO", fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                feedback = "Reloading AWDL driver in RAM…"
+                                val s = AirDropController.loadDriver(force = true)
+                                applyState(s, syncInputs = false)
+                                feedback = if (s.driverLoaded) "AWDL driver reloaded in RAM" else s.lastError
+                                busy = false
+                            }
+                        },
+                        enabled = !busy && state.moduleInstalled,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, palette.border),
+                    ) {
+                        Icon(Icons.Rounded.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Reload AWDL", fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                feedback = "Loading AWDL driver in RAM…"
+                                val s = AirDropController.loadDriver(force = false)
+                                applyState(s, syncInputs = false)
+                                feedback = if (s.driverLoaded) "AWDL driver loaded in RAM" else s.lastError
+                                busy = false
+                            }
+                        },
+                        enabled = !busy && state.moduleInstalled,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, palette.border),
+                    ) {
+                        Icon(Icons.Rounded.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Load AWDL KO", fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onRequestAddTile,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, palette.border),
+                    ) {
+                        Icon(Icons.Rounded.GridView, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Add QS Tile", fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            if (state.driverLoaded) {
                 OutlinedButton(
                     onClick = onRequestAddTile,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, palette.border),
                 ) {
@@ -784,63 +1001,22 @@ private fun AirDropSettingsScreen(
                     Spacer(Modifier.width(6.dp))
                     Text("Add QS Tile", fontSize = 13.sp)
                 }
-
-                OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            busy = true
-                            feedback = "Reloading AWDL driver in RAM…"
-                            applyState(AirDropController.loadDriver(force = true), syncInputs = false)
-                            feedback = if (state.driverLoaded) "AWDL driver reloaded in RAM" else state.lastError
-                            busy = false
-                        }
-                    },
-                    enabled = !busy && state.moduleInstalled,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, palette.border),
-                ) {
-                    Icon(Icons.Rounded.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Reload Driver", fontSize = 13.sp)
-                }
             }
 
-            // Dynamic Island overlay permission row
-            val hasOverlay = remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+            // HyperOS Super Island (focus notification) status row
+            val focus = remember { AirDropIsland.focusStatus(context) }
             OrbCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Dynamic Island Overlay",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.fgStrong,
-                        )
-                        Text(
-                            text = if (hasOverlay.value) "Overlay pill enabled ✓"
-                                   else "Tap to grant 'Display over other apps'",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (hasOverlay.value) palette.green else palette.amber,
-                        )
-                    }
-                    if (!hasOverlay.value) {
-                        TextButton(onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:${context.packageName}"),
-                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                )
-                            }
-                        }) {
-                            Text("Grant", color = palette.blue)
-                        }
-                    }
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "HyperOS Super Island",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.fgStrong,
+                    )
+                    Text(
+                        text = focus.second,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (focus.first) palette.green else palette.amber,
+                    )
                 }
             }
         }

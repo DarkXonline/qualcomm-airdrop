@@ -16,6 +16,8 @@ mkdir -p "$RUN_DIR" "$CFG_DIR"
 chmod 0700 "$RUN_DIR" "$CFG_DIR"
 rm -rf "$RUN_DIR/ipc" "$RUN_DIR/cmd.req" "$RUN_DIR/cmd.resp" 2>/dev/null
 ln -sfn "$CTL" "$RUN_DIR/airdropctl" 2>/dev/null || true
+[ -d /data/adb/ksu/bin ] && ln -sfn "$CTL" /data/adb/ksu/bin/airdropctl 2>/dev/null || true
+[ -d /data/adb/ap/bin ] && ln -sfn "$CTL" /data/adb/ap/bin/airdropctl 2>/dev/null || true
 
 log() {
   echo "$(date '+%Y-%m-%d %H:%M:%S') [service] $*" >> "$LOG"

@@ -7,8 +7,73 @@
 
 set -u
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-MODDIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PATH="/system/bin:/system/xbin:/product/bin:/vendor/bin:/data/adb/ksu/bin:${PATH:-}"
+export PATH
+
+SCRIPT_PATH="$0"
+if command -v readlink >/dev/null 2>&1; then
+  RESOLVED="$(readlink -f "$0" 2>/dev/null || true)"
+  [ -n "$RESOLVED" ] && SCRIPT_PATH="$RESOLVED"
+fi
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd)"
+MODDIR="$(cd "${SCRIPT_DIR:-.}/.." 2>/dev/null && pwd)"
+if [ ! -f "$MODDIR/module.prop" ] && [ -f "/data/adb/modules/xiaomi15-airdrop/module.prop" ]; then
+  MODDIR="/data/adb/modules/xiaomi15-airdrop"
+fi
+
+print_help() {
+  cat <<'EOF'
+airdropctl — Xiaomi 15 (dada) Native AirDrop CLI (root)
+
+Usage:
+  airdropctl status                  Print live JSON status
+  airdropctl preflight               Verify device, kernel, stock .ko & deps
+  airdropctl test-stock-cycle        Verify stock driver unload/reload works
+  airdropctl load [--force]          Load patched AWDL driver into RAM
+  airdropctl unload                  Restore stock Wi-Fi driver
+  airdropctl start [ask|auto|send-only]
+  airdropctl stop | toggle           Stop receiver/radio or toggle state
+  airdropctl set-mode <off|ask|auto|send-only>
+  airdropctl set-config [options]    Update & persist settings:
+      --name <STR>                   Device name shown to Apple devices
+      --dir <PATH>                   Download folder (default /sdcard/Download/AirDrop)
+      --channel <6|44|149>           AWDL channel (2.4 GHz ch 6, 5 GHz 44/149)
+      --mac <AA:BB:CC:DD:EE:FF>      AWDL virtual MAC
+      --speed <max|fast|compatible>  TX profile (max=65Mbps, fast=39Mbps, compatible=6Mbps)
+      --auto-start <0|1>             Auto-start AirDrop at boot
+      --load-at-boot <0|1>           Swap driver at boot
+      --restore-on-off <0|1>         Auto-restore stock KO when AirDrop turns Off
+  airdropctl browse [secs]           Scan nearby AirDrop receivers (default 5s)
+  airdropctl send [options] [--] <file...> | --url <URL>
+      --to <NAME>                    Target device name
+      --mac <MAC>                    Target AWDL MAC address
+      --seconds <N>                  Discovery timeout in seconds (default 30)
+      --url <URL>                    Send a link instead of files
+  airdropctl accept | decline        Answer a pending incoming Ask request
+  airdropctl logs                    Show recent module/daemon logs
+  airdropctl owly <args...>          Run bundled owly binary with daemon HOME/state
+  airdropctl help | --help           Show this help
+
+Examples:
+  su -c "airdropctl status"
+  airdropctl set-mode auto
+  airdropctl set-config --channel 44 --speed max
+  airdropctl browse 10
+  airdropctl send --to "iPhone" /sdcard/Download/photo.jpg
+EOF
+}
+
+case "${1:-}" in
+  help|-h|--help)
+    print_help
+    exit 0
+    ;;
+esac
+
+if [ "$(id -u 2>/dev/null || echo 1)" -ne 0 ]; then
+  echo "ERROR: airdropctl must be run as root (in terminal: run 'su' first, or: su -c 'airdropctl $*')" >&2
+  exit 1
+fi
 
 RUN_DIR="/data/local/tmp/awdl"
 CFG_DIR="/data/adb/xiaomi15-airdrop"
@@ -53,6 +118,14 @@ AWDL_FREQ="2437"
 AWDL_MAC="02:17:f2:60:00:02"
 AUTO_START="0"
 LOAD_AT_BOOT="0"
+RESTORE_ON_OFF="0"
+# AWDL data TX tuning (live-switchable):
+#   max        HT MCS7 (65 Mbps) + multi-packet A-MSDU   (default, verified with iPhone)
+#   fast       HT MCS4 (39 Mbps) + multi-packet A-MSDU   (more robust at longer range)
+#   compatible legacy OFDM 6 Mbps, one packet per frame  (slow, maximum compatibility)
+# Note: A-MSDU aggregation needs an HT/VHT PHY - legacy OFDM PPDUs cannot carry the
+# ~7.9 KB aggregated MPDUs, which is why "OFDM 24 + A-MSDU" broke sending.
+SPEED_PROFILE="max"
 
 normalize_channel() {
   case "$AWDL_CHANNEL" in
@@ -87,6 +160,8 @@ save_config() {
     printf 'AWDL_MAC=%s\n' "$(shell_quote "$AWDL_MAC")"
     printf 'AUTO_START=%s\n' "$(shell_quote "$AUTO_START")"
     printf 'LOAD_AT_BOOT=%s\n' "$(shell_quote "$LOAD_AT_BOOT")"
+    printf 'RESTORE_ON_OFF=%s\n' "$(shell_quote "$RESTORE_ON_OFF")"
+    printf 'SPEED_PROFILE=%s\n' "$(shell_quote "$SPEED_PROFILE")"
   } > "$tmp"
   mv -f "$tmp" "$CFG_FILE"
   chmod 0600 "$CFG_FILE" 2>/dev/null || true
@@ -285,6 +360,7 @@ cmd_load() {
     capture_kernel_log
     log_load "patched insmod failed -> restoring stock"
     if restore_stock; then
+      sleep 2
       wifi_on
       set_error "Kernel rejected the patched driver; stock Wi-Fi restored (see $LOAD_LOG)"
     else
@@ -302,6 +378,7 @@ cmd_load() {
     log_load "wlan0 did not appear with patched driver -> rolling back"
     wifi_off
     if restore_stock; then
+      sleep 2
       wifi_on
       set_error "Patched driver loaded but Wi-Fi did not come up; rolled back to stock"
     else
@@ -323,15 +400,30 @@ cmd_unload() {
     echo "Stock Wi-Fi driver already active"
     return 0
   fi
-  cmd_stop >/dev/null 2>&1 || true
+  _had_wifi=0
+  if [ "$(settings get global wifi_on 2>/dev/null || echo 1)" != "0" ] || [ -d /sys/class/net/wlan0 ]; then
+    _had_wifi=1
+  fi
+  if [ "${SKIP_STOP_BEFORE_UNLOAD:-0}" != "1" ]; then
+    SKIP_AUTO_RESTORE=1 cmd_stop >/dev/null 2>&1 || true
+  fi
   log_load "=== driver swap: patched -> stock ==="
   wifi_off
   if restore_stock; then
-    wifi_on
+    sleep 2
+    if [ "$_had_wifi" = "1" ]; then
+      wifi_on
+      if ! wait_wlan0 15; then
+        wifi_on
+        wait_wlan0 25 >/dev/null 2>&1 || true
+      fi
+    fi
     clear_error
+    log_load "stock driver active"
     echo "Stock Wi-Fi driver restored"
   else
-    wifi_on
+    sleep 2
+    [ "$_had_wifi" = "1" ] && wifi_on
     set_error "Could not restore stock driver - reboot to restore Wi-Fi"
     echo "ERROR: $(cat "$LAST_ERR_FILE")" >&2
     return 1
@@ -395,8 +487,57 @@ cleanup_port8770_redirect() {
   ip6tables -t nat -D PREROUTING -i awdl0 -p tcp --dport 8770 -j REDIRECT --to-ports 8771 2>/dev/null || true
 }
 
+set_param() {
+  [ -w "$PARAMS/$1" ] && echo "$2" > "$PARAMS/$1" 2>/dev/null || true
+}
+
+# Driver reads these per frame, so they can be changed while AirDrop is running.
+apply_speed_profile() {
+  is_driver_loaded || return 0
+  set_param awdl_tx_capacity 256
+  case "$SPEED_PROFILE" in
+    compatible)
+      set_param awdl_phy 0
+      set_param awdl_rate_mbps 6
+      set_param awdl_amsdu 1
+      ;;
+    max)
+      set_param awdl_phy 2
+      set_param awdl_mcs 7
+      set_param awdl_nss 1
+      set_param awdl_rate_mbps 24
+      set_param awdl_amsdu 2
+      set_param awdl_amsdu_max 5
+      set_param awdl_collect_us 1500
+      ;;
+    fast)
+      set_param awdl_phy 2
+      set_param awdl_mcs 4
+      set_param awdl_nss 1
+      set_param awdl_rate_mbps 24
+      set_param awdl_amsdu 2
+      set_param awdl_amsdu_max 5
+      set_param awdl_collect_us 1500
+      ;;
+    *)
+      set_param awdl_phy 2
+      set_param awdl_mcs 7
+      set_param awdl_nss 1
+      set_param awdl_rate_mbps 24
+      set_param awdl_amsdu 2
+      set_param awdl_amsdu_max 5
+      set_param awdl_collect_us 1500
+      ;;
+  esac
+}
+
+normalize_speed() {
+  case "$SPEED_PROFILE" in compatible|fast|max) ;; *) SPEED_PROFILE="max" ;; esac
+}
+
 radio_up() {
   normalize_channel
+  normalize_speed
 
   if ! is_awdl_enabled && is_softap_active; then
     set_error "Wi-Fi Hotspot is active — turn off Hotspot to use AirDrop"
@@ -433,12 +574,11 @@ radio_up() {
     #   bursts during the AirDrop Upload phase are not back-pressured by
     #   NETDEV_TX_BUSY too early.
     # Safe production tuning before awdl_enable=1 (keep default PHY/MTU=1450 for Apple/Broadcom interop).
-    [ -w "$PARAMS/awdl_phy" ]         && echo 0   > "$PARAMS/awdl_phy"         2>/dev/null || true
-    [ -w "$PARAMS/awdl_amsdu" ]       && echo 1   > "$PARAMS/awdl_amsdu"       2>/dev/null || true
-    [ -w "$PARAMS/awdl_tx_capacity" ] && echo 256 > "$PARAMS/awdl_tx_capacity" 2>/dev/null || true
+    apply_speed_profile
     echo 1 > "$PARAMS/awdl_enable" || { set_error "Failed writing awdl_enable=1 (check SELinux)"; return 1; }
   fi
 
+  apply_speed_profile
   ip link set awdlmon0 mtu 8192 2>/dev/null || true
   ip link set awdlmon0 up || { set_error "Failed bringing awdlmon0 up"; return 1; }
 
@@ -579,6 +719,9 @@ cmd_stop() {
   rm -f "$PEERS_FILE"
   RECEIVE_MODE="off"
   save_config
+  if [ "${RESTORE_ON_OFF:-0}" = "1" ] && [ "${SKIP_AUTO_RESTORE:-0}" != "1" ] && is_driver_loaded; then
+    SKIP_STOP_BEFORE_UNLOAD=1 cmd_unload >/dev/null 2>&1 || true
+  fi
   write_state
   notify_app_state
 }
@@ -597,11 +740,11 @@ cmd_set_mode() {
     off)
       cmd_stop
       ;;
-    ask|auto)
+    ask|auto|send-only)
       cmd_start "$new_mode"
       ;;
     *)
-      echo "ERROR: Unknown mode '$new_mode'" >&2
+      echo "ERROR: Unknown mode '$new_mode' (expected off|ask|auto|send-only)" >&2
       return 1
       ;;
   esac
@@ -640,6 +783,16 @@ cmd_set_config() {
         case "${2:-0}" in 1) LOAD_AT_BOOT=1 ;; *) LOAD_AT_BOOT=0 ;; esac
         shift 2
         ;;
+      --restore-on-off)
+        case "${2:-0}" in 1) RESTORE_ON_OFF=1 ;; *) RESTORE_ON_OFF=0 ;; esac
+        shift 2
+        ;;
+      --speed)
+        SPEED_PROFILE="${2:-max}"
+        normalize_speed
+        apply_speed_profile
+        shift 2
+        ;;
       *)
         shift
         ;;
@@ -650,7 +803,7 @@ cmd_set_config() {
   save_config
 
   if [ "$was_active" = "1" ] && [ "$active_mode" != "off" ]; then
-    cmd_stop >/dev/null
+    SKIP_AUTO_RESTORE=1 cmd_stop >/dev/null
     cmd_start "$active_mode" >/dev/null
   else
     write_state
@@ -749,15 +902,39 @@ cmd_send() {
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      -h|--help)
+        echo "Usage: airdropctl send [--to <name> | --mac <mac>] [--seconds <N>] [--url <url> | <files...>]"
+        return 0
+        ;;
       --to) target_name="${2:-}"; shift 2 ;;
+      --to=*) target_name="${1#--to=}"; shift ;;
       --mac) target_mac="${2:-}"; shift 2 ;;
+      --mac=*) target_mac="${1#--mac=}"; shift ;;
       --url) target_url="${2:-}"; shift 2 ;;
+      --url=*) target_url="${1#--url=}"; shift ;;
       --seconds) secs="${2:-30}"; shift 2 ;;
+      --seconds=*) secs="${1#--seconds=}"; shift ;;
       --) shift; break ;;
-      -*) shift ;;
+      -*)
+        printf '{"ok":false,"error":"Unknown send option: %s"}\n' "$(json_escape "$1")"
+        return 1
+        ;;
       *) break ;;
     esac
   done
+
+  if [ -z "$target_url" ]; then
+    if [ "$#" -eq 0 ]; then
+      printf '{"ok":false,"error":"No files or --url specified"}\n'
+      return 1
+    fi
+    for _f in "$@"; do
+      if [ ! -e "$_f" ]; then
+        printf '{"ok":false,"error":"File not found: %s"}\n' "$(json_escape "$_f")"
+        return 1
+      fi
+    done
+  fi
 
   ephemeral=0
   if ! read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
@@ -920,6 +1097,8 @@ emit_state_json() {
   printf '"mac":"%s",' "$(json_escape "$AWDL_MAC")"
   printf '"auto_start":%s,' "$([ "$AUTO_START" = "1" ] && echo true || echo false)"
   printf '"load_at_boot":%s,' "$([ "$LOAD_AT_BOOT" = "1" ] && echo true || echo false)"
+  printf '"restore_on_off":%s,' "$([ "$RESTORE_ON_OFF" = "1" ] && echo true || echo false)"
+  printf '"speed_profile":"%s",' "$(json_escape "$SPEED_PROFILE")"
   printf '"pending_request":"%s",' "$(json_escape "$pending")"
   printf '"last_error":"%s",' "$(json_escape "$last_err")"
   printf '"peers":'
@@ -948,12 +1127,16 @@ case "$cmd" in
     cmd_load "${1:-}"
     rc=$?
     write_state
+    notify_app_state
+    cat "$STATE_FILE"
     exit "$rc"
     ;;
-  unload)
+  unload|restore-stock)
     cmd_unload
     rc=$?
     write_state
+    notify_app_state
+    cat "$STATE_FILE"
     exit "$rc"
     ;;
   test-stock-cycle)
@@ -1013,8 +1196,11 @@ case "$cmd" in
       fi
     done
     ;;
+  owly)
+    HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" "$OWLY_BIN" "$@"
+    ;;
   *)
-    echo "Usage: $0 {status|preflight|test-stock-cycle|load|unload|start [ask|auto|send-only]|stop|toggle|set-mode <off|ask|auto>|set-config [--name .. --dir .. --channel .. --mac .. --auto-start 0|1 --load-at-boot 0|1]|ensure-radio|release-radio|browse [secs]|send [--mac ..|--to ..] [--url ..] [files...]|accept|decline|logs}" >&2
+    echo "Usage: airdropctl {status|preflight|test-stock-cycle|load|unload|start [ask|auto|send-only]|stop|toggle|set-mode <off|ask|auto|send-only>|set-config [--name .. --dir .. --channel .. --mac .. --speed max|fast|compatible --auto-start 0|1 --load-at-boot 0|1]|ensure-radio|release-radio|browse [secs]|send [--mac ..|--to ..] [--seconds N] [--url .. | files...]|accept|decline|logs|owly|help}" >&2
     exit 1
     ;;
 esac

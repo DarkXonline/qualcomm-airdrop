@@ -4,10 +4,14 @@ import android.content.ComponentName
 import android.content.Context
 import android.service.quicksettings.TileService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 /** Inferred device category used to pick the right icon in the UI. */
 enum class DeviceKind { PHONE, LAPTOP, TABLET, OTHER }
@@ -17,6 +21,7 @@ fun inferDeviceKind(name: String): DeviceKind {
     val lower = name.lowercase()
     return when {
         lower.contains("iphone") || lower.contains("razr") || lower.contains("pixel") ||
+            lower.contains("xiaomi") || lower.contains("mi ") ||
             lower.contains("galaxy") || lower.contains("phone") -> DeviceKind.PHONE
         lower.contains("macbook") || lower.contains("imac") || lower.contains("mac") ||
             lower.contains("m2air") || lower.contains("laptop") -> DeviceKind.LAPTOP
@@ -75,12 +80,15 @@ data class AirDropState(
     val discoverable: Boolean = false,
     val mode: ReceiveMode = ReceiveMode.OFF,
     val preferredMode: ReceiveMode = ReceiveMode.ASK,
-    val deviceName: String = "Razr 60 Ultra",
+    val deviceName: String = "Xiaomi 15",
     val downloadDir: String = "/sdcard/Download/AirDrop",
     val channel: Int = 6,
     val freq: Int = 2437,
     val mac: String = "02:17:f2:60:00:02",
     val autoStart: Boolean = false,
+    val loadAtBoot: Boolean = false,
+    val restoreOnOff: Boolean = false,
+    val speedProfile: String = "max",
     val pendingRequest: String = "",
     val lastError: String = "",
     val peers: List<AirDropPeer> = emptyList(),
@@ -92,9 +100,8 @@ data class SendResult(
 )
 
 object AirDropController {
-    private const val STATE_JSON_PATH = "/data/local/tmp/awdl/state.json"
-    private const val IPC_DIR_PATH = "/data/local/tmp/awdl/ipc"
     private val CTL_CANDIDATES = listOf(
+        "/data/adb/modules/xiaomi15-airdrop/bin/airdropctl",
         "/data/adb/modules/razr-airdrop/bin/airdropctl",
         "/data/local/tmp/awdl/airdropctl",
     )
@@ -111,67 +118,96 @@ object AirDropController {
 
     private data class ExecOutput(val exitCode: Int, val stdout: String, val stderr: String)
 
-    /**
-     * Rootless IPC via airdropd (/data/local/tmp/awdl/ipc/<id>.req -> .resp/.rc).
-     * Returns null if the IPC directory is unavailable/unwritable or airdropd doesn't reply.
-     */
-    private suspend fun runViaIpc(subcommand: String, timeoutMs: Long = 20_000L): ExecOutput? =
-        withContext(Dispatchers.IO) {
-            val ipcDir = File(IPC_DIR_PATH)
-            if (!ipcDir.isDirectory || !ipcDir.canWrite()) return@withContext null
-            val id = "${System.currentTimeMillis()}-${(Math.random() * 1_000_000).toInt()}"
-            val tmpFile = File(ipcDir, "$id.tmp")
-            val reqFile = File(ipcDir, "$id.req")
-            val respFile = File(ipcDir, "$id.resp")
-            val rcFile = File(ipcDir, "$id.rc")
-            try {
-                tmpFile.writeText(subcommand)
-                if (!tmpFile.renameTo(reqFile)) {
-                    tmpFile.delete()
-                    return@withContext null
+    // ── State cache (fed by airdropd broadcasts and by every successful status call) ──
+
+    @Volatile private var appContext: Context? = null
+    @Volatile private var cachedState: AirDropState? = null
+    @Volatile private var cachedAt: Long = 0L
+    private val _stateFlow = MutableStateFlow<AirDropState?>(null)
+    /** Emits every time fresh state arrives (from a command result or a daemon broadcast). */
+    val stateFlow: StateFlow<AirDropState?> = _stateFlow
+
+    private const val PREFS = "airdrop_state"
+    private const val KEY_JSON = "state_json"
+    private const val KEY_AT = "state_at"
+
+    fun attach(context: Context) {
+        if (appContext == null) appContext = context.applicationContext
+    }
+
+    private fun storeState(state: AirDropState, raw: String?) {
+        cachedState = state
+        cachedAt = System.currentTimeMillis()
+        _stateFlow.value = state
+        if (raw != null) {
+            appContext?.let { ctx ->
+                runCatching {
+                    ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putString(KEY_JSON, raw).putLong(KEY_AT, cachedAt).apply()
                 }
-                val deadline = System.currentTimeMillis() + timeoutMs
-                while (System.currentTimeMillis() < deadline) {
-                    if (respFile.exists()) {
-                        val out = respFile.readText().trim()
-                        val rc = runCatching { rcFile.readText().trim().toInt() }.getOrDefault(0)
-                        respFile.delete()
-                        rcFile.delete()
-                        return@withContext ExecOutput(rc, out, "")
-                    }
-                    Thread.sleep(100)
-                }
-                reqFile.delete()
-                null
-            } catch (_: Exception) {
-                tmpFile.delete()
-                reqFile.delete()
-                null
             }
         }
-
-    private suspend fun runCtl(subcommand: String, timeoutMs: Long = 20_000L): ExecOutput {
-        runViaIpc(subcommand, timeoutMs)?.let { return it }
-        return runRoot(resolveCtlCommand(subcommand))
     }
 
-    private suspend fun runRoot(command: String): ExecOutput = withContext(Dispatchers.IO) {
-        try {
-            val proc = ProcessBuilder("su", "-c", command).start()
-            val stdout = proc.inputStream.bufferedReader().use { it.readText() }
-            val stderr = proc.errorStream.bufferedReader().use { it.readText() }
-            val code = proc.waitFor()
-            ExecOutput(code, stdout.trim(), stderr.trim())
+    /** Parse + cache a state.json payload pushed by the daemon. */
+    fun cacheStateJson(raw: String): AirDropState? =
+        runCatching { parseStateJson(raw) }.getOrNull()?.also { storeState(it, raw) }
+
+    /**
+     * Last known state. [maxAgeMs] limits how stale it may be (default 20 s);
+     * pass Long.MAX_VALUE for an instant first paint.
+     */
+    fun readCachedState(maxAgeMs: Long = 20_000L): AirDropState? {
+        val now = System.currentTimeMillis()
+        cachedState?.let { if (now - cachedAt <= maxAgeMs) return it }
+        val ctx = appContext ?: return null
+        return runCatching {
+            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val at = prefs.getLong(KEY_AT, 0L)
+            val raw = prefs.getString(KEY_JSON, null)
+            if (raw == null || now - at > maxAgeMs) null else parseStateJson(raw)
+        }.getOrNull()
+    }
+
+    // ── Root command execution ──
+
+    private suspend fun runCtl(subcommand: String, timeoutMs: Long = 30_000L): ExecOutput =
+        runRoot(resolveCtlCommand(subcommand), timeoutMs)
+
+    /**
+     * Run a command through KernelSU/Magisk `su`.
+     *
+     * airdropctl starts long-lived background daemons (owly, the receive FIFO holder).
+     * Even when they redirect their output, any inherited pipe would keep stdout open
+     * forever, so we never wait for EOF: we wait for the `su` process itself to exit
+     * (bounded by [timeoutMs]), then collect whatever output has arrived and close the
+     * pipes. This is what used to leave the UI stuck on "Updating Radio…".
+     */
+    private suspend fun runRoot(command: String, timeoutMs: Long = 30_000L): ExecOutput = withContext(Dispatchers.IO) {
+        val proc = try {
+            ProcessBuilder("su", "-c", command).start()
         } catch (e: Exception) {
-            ExecOutput(-1, "", e.message ?: "Failed to invoke su")
+            return@withContext ExecOutput(-1, "", e.message ?: "Failed to invoke su")
         }
-    }
-
-    /** Fast non-root read of cached state.json written by airdropd/airdropctl. */
-    fun readCachedState(): AirDropState? {
-        val file = File(STATE_JSON_PATH)
-        if (!file.canRead()) return null
-        return runCatching { parseStateJson(file.readText()) }.getOrNull()
+        runCatching { proc.outputStream.close() }
+        val out = ByteArrayOutputStream()
+        val err = ByteArrayOutputStream()
+        val tOut = thread(isDaemon = true, name = "su-stdout") { runCatching { proc.inputStream.copyTo(out) } }
+        val tErr = thread(isDaemon = true, name = "su-stderr") { runCatching { proc.errorStream.copyTo(err) } }
+        val finished = runCatching { proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!finished) runCatching { proc.destroy() }
+        tOut.join(1_500)
+        tErr.join(300)
+        runCatching { proc.inputStream.close() }
+        runCatching { proc.errorStream.close() }
+        val code = if (finished) runCatching { proc.exitValue() }.getOrDefault(1) else 124
+        val stdout = synchronized(out) { out.toString(Charsets.UTF_8.name()) }.trim()
+        val stderr = synchronized(err) { err.toString(Charsets.UTF_8.name()) }.trim()
+        if (!finished) {
+            ExecOutput(code, stdout, stderr.ifBlank { "Timed out waiting for airdropctl (${timeoutMs / 1000}s)" })
+        } else {
+            ExecOutput(code, stdout, stderr)
+        }
     }
 
     suspend fun getStatus(): AirDropState {
@@ -181,18 +217,23 @@ object AirDropController {
 
     suspend fun loadDriver(force: Boolean = false): AirDropState {
         val arg = if (force) "load --force" else "load"
-        val res = runCtl(arg, timeoutMs = 30_000L)
+        val res = runCtl(arg, timeoutMs = 120_000L)
+        return parseCommandState(res)
+    }
+
+    suspend fun unloadDriver(): AirDropState {
+        val res = runCtl("unload", timeoutMs = 120_000L)
         return parseCommandState(res)
     }
 
     suspend fun toggle(context: Context? = null): AirDropState {
-        val res = runCtl("toggle")
+        val res = runCtl("toggle", timeoutMs = 120_000L)
         context?.let { requestTileSync(it) }
         return parseCommandState(res)
     }
 
     suspend fun setMode(mode: ReceiveMode, context: Context? = null): AirDropState {
-        val res = runCtl("set-mode ${mode.wire}")
+        val res = runCtl("set-mode ${mode.wire}", timeoutMs = 120_000L)
         context?.let { requestTileSync(it) }
         return parseCommandState(res)
     }
@@ -201,23 +242,27 @@ object AirDropController {
         deviceName: String,
         downloadDir: String,
         channel: Int,
+        speedProfile: String = "max",
         autoStart: Boolean,
+        restoreOnOff: Boolean = false,
         context: Context? = null,
     ): AirDropState {
         val cmd = buildString {
             append("set-config")
-            append(" --name ").append(shellQuote(deviceName.trim().ifBlank { "Razr 60 Ultra" }))
+            append(" --name ").append(shellQuote(deviceName.trim().ifBlank { "Xiaomi 15" }))
             append(" --dir ").append(shellQuote(downloadDir.trim().ifBlank { "/sdcard/Download/AirDrop" }))
             append(" --channel ").append(channel)
+            append(" --speed ").append(shellQuote(speedProfile))
             append(" --auto-start ").append(if (autoStart) "1" else "0")
+            append(" --restore-on-off ").append(if (restoreOnOff) "1" else "0")
         }
-        val res = runCtl(cmd)
+        val res = runCtl(cmd, timeoutMs = 120_000L)
         context?.let { requestTileSync(it) }
         return parseCommandState(res)
     }
 
     suspend fun ensureRadio(): AirDropState {
-        val res = runCtl("ensure-radio")
+        val res = runCtl("ensure-radio", timeoutMs = 120_000L)
         return parseCommandState(res)
     }
 
@@ -229,7 +274,7 @@ object AirDropController {
     suspend fun browse(seconds: Int = 5): Pair<List<AirDropPeer>, String?> {
         val res = runCtl("browse $seconds", timeoutMs = (seconds + 15) * 1000L)
         if (res.exitCode == 127) {
-            return emptyList<AirDropPeer>() to "Magisk module razr-airdrop is not installed."
+            return emptyList<AirDropPeer>() to "Magisk module xiaomi15-airdrop is not installed."
         }
         if (res.exitCode == -1) {
             return emptyList<AirDropPeer>() to "Root (su) is unavailable."
@@ -322,7 +367,7 @@ object AirDropController {
             else -> ""
         }
         val quotedFiles = filePaths.joinToString(" ") { shellQuote(it) }
-        val res = runCtl("send $targetArgs -- $quotedFiles", timeoutMs = 120_000L)
+        val res = runCtl("send $targetArgs -- $quotedFiles", timeoutMs = 2 * 60 * 60_000L)
         return parseSendResult(res)
     }
 
@@ -332,7 +377,7 @@ object AirDropController {
             peer.name.isNotBlank() -> "--to ${shellQuote(peer.name)}"
             else -> ""
         }
-        val res = runCtl("send $targetArgs --url ${shellQuote(url)}", timeoutMs = 45_000L)
+        val res = runCtl("send $targetArgs --url ${shellQuote(url)}", timeoutMs = 10 * 60_000L)
         return parseSendResult(res)
     }
 
@@ -344,6 +389,17 @@ object AirDropController {
 
     suspend fun declineIncoming(context: Context? = null): Boolean {
         val res = runCtl("decline")
+        context?.let { requestTileSync(it) }
+        return res.exitCode == 0
+    }
+
+    suspend fun cancelSend(): Boolean {
+        val res = runCtl("cancel-send", timeoutMs = 15_000L)
+        return res.exitCode == 0
+    }
+
+    suspend fun cancelReceive(context: Context? = null): Boolean {
+        val res = runCtl("cancel-receive", timeoutMs = 15_000L)
         context?.let { requestTileSync(it) }
         return res.exitCode == 0
     }
@@ -381,7 +437,7 @@ object AirDropController {
 
     private fun parseCommandState(res: ExecOutput): AirDropState {
         if (res.exitCode == -1) {
-            return (readCachedState() ?: AirDropState()).copy(
+            return (readCachedState(Long.MAX_VALUE) ?: AirDropState()).copy(
                 rootAvailable = false,
                 lastError = "Root access (su) required. Grant root in Magisk / KernelSU.",
             )
@@ -390,16 +446,16 @@ object AirDropController {
             return AirDropState(
                 moduleInstalled = false,
                 rootAvailable = true,
-                lastError = "Flash razr-airdrop-magisk zip in Magisk / KernelSU and reboot.",
+                lastError = "Flash xiaomi15-dada-airdrop-magisk zip in Magisk / KernelSU and reboot.",
             )
         }
         val jsonLine = extractJsonLine(res.stdout)
         if (jsonLine != null) {
-            return runCatching { parseStateJson(jsonLine) }.getOrElse {
+            return runCatching { parseStateJson(jsonLine).also { storeState(it, jsonLine) } }.getOrElse {
                 AirDropState(lastError = "Malformed status JSON: ${it.message}")
             }
         }
-        return (readCachedState() ?: AirDropState()).copy(
+        return (readCachedState(Long.MAX_VALUE) ?: AirDropState()).copy(
             lastError = res.stderr.ifBlank { res.stdout.ifBlank { "Command failed (exit ${res.exitCode})" } },
         )
     }
@@ -457,12 +513,15 @@ object AirDropController {
             discoverable = obj.optBoolean("discoverable", false),
             mode = ReceiveMode.fromWire(obj.optString("mode", "off")),
             preferredMode = ReceiveMode.fromWire(obj.optString("preferred_mode", "ask")),
-            deviceName = obj.optString("device_name", "Razr 60 Ultra"),
+            deviceName = obj.optString("device_name", "Xiaomi 15"),
             downloadDir = obj.optString("download_dir", "/sdcard/Download/AirDrop"),
             channel = obj.optInt("channel", 6),
             freq = obj.optInt("freq", 2437),
             mac = obj.optString("mac", "02:17:f2:60:00:02"),
             autoStart = obj.optBoolean("auto_start", false),
+            loadAtBoot = obj.optBoolean("load_at_boot", false),
+            restoreOnOff = obj.optBoolean("restore_on_off", false),
+            speedProfile = obj.optString("speed_profile", "max"),
             pendingRequest = obj.optString("pending_request", ""),
             lastError = obj.optString("last_error", ""),
             peers = peers,
