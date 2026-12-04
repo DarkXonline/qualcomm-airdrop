@@ -1,0 +1,1030 @@
+diff --git a/crates/owly-airdrop/src/driver/receiver.rs b/crates/owly-airdrop/src/driver/receiver.rs
+index cfec681..43cb4cb 100644
+--- a/crates/owly-airdrop/src/driver/receiver.rs
++++ b/crates/owly-airdrop/src/driver/receiver.rs
+@@ -43,6 +43,12 @@ pub struct Options {
+     /// A connection with no traffic for this long, and no prompt up, is
+     /// closed.
+     pub idle_timeout: Duration,
++    /// Idle timeout after `/Ask` is accepted while the sender prepares `/Upload`.
++    pub post_accept_timeout: Option<Duration>,
++    /// Idle timeout between packets while `/Upload` is active.
++    pub upload_idle_timeout: Option<Duration>,
++    /// Emit `UploadStarted` and `Progress` events for live UI progress bars.
++    pub report_progress: bool,
+ }
+ 
+ impl Options {
+@@ -52,6 +58,9 @@ impl Options {
+             destination,
+             max_connections: 16,
+             idle_timeout: Duration::from_secs(60),
++            post_accept_timeout: None,
++            upload_idle_timeout: None,
++            report_progress: false,
+         }
+     }
+ }
+@@ -87,6 +96,15 @@ pub enum ReceiverEvent {
+     Withdrawn {
+         id: u64,
+     },
++    UploadStarted {
++        id: u64,
++        total_bytes: Option<u64>,
++    },
++    Progress {
++        id: u64,
++        bytes_received: u64,
++        total_bytes: Option<u64>,
++    },
+     Urls {
+         id: u64,
+         urls: Vec<String>,
+@@ -300,6 +318,14 @@ impl Task {
+         let mut eof = false;
+         // Upload bytes in the current rate window, and when it ends.
+         let mut window = (0u64, Instant::now() + RATE_WINDOW);
++        let mut accepted_waiting_upload = false;
++        let mut offered_file_count: usize = 0;
++        let mut ask_total_bytes: Option<u64> = None;
++        let mut upload_content_len: Option<u64> = None;
++        let mut cpio_single_total: Option<u64> = None;
++        let mut uncompressed_written: u64 = 0;
++        let mut compressed_received: u64 = 0;
++        let mut last_progress_emit: Option<Instant> = None;
+         loop {
+             while let Some(event) = conn.poll() {
+                 match event {
+@@ -337,6 +363,26 @@ impl Task {
+                                  receiver without SUPPORTS_URL (MDNS-5)"
+                             );
+                         }
++                        offered_file_count = match &ask.offer {
++                            Offer::Files(files) => files.len(),
++                            Offer::Urls(_) => 0,
++                        };
++                        ask_total_bytes = match &ask.offer {
++                            Offer::Files(files)
++                                if !files.is_empty()
++                                    && files.iter().all(|f| f.is_directory || f.size.unwrap_or(0) > 0) =>
++                            {
++                                let sum: u64 = files.iter().filter_map(|f| f.size).sum();
++                                (sum > 0).then_some(sum)
++                            }
++                            _ => None,
++                        };
++                        accepted_waiting_upload = false;
++                        upload_content_len = None;
++                        cpio_single_total = None;
++                        uncompressed_written = 0;
++                        compressed_received = 0;
++                        last_progress_emit = None;
+                         id = self.ids.fetch_add(1, Ordering::Relaxed);
+                         held.update(|s| s.busy = true);
+                         let (reply, rx) = oneshot::channel();
+@@ -353,6 +399,7 @@ impl Task {
+                     }
+                     Event::AskWithdrawn => {
+                         answer = None;
++                        accepted_waiting_upload = false;
+                         held.update(|s| s.busy = false);
+                         let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+                     }
+@@ -362,9 +409,21 @@ impl Task {
+                     Event::UploadStarted => match Staging::new(&self.options.destination).await {
+                         Ok(s) => {
+                             staging = Some(s);
++                            accepted_waiting_upload = false;
++                            upload_content_len = conn.upload_content_length();
++                            let up_idle = self.options.upload_idle_timeout.unwrap_or(idle_timeout);
++                            idle = Instant::now() + up_idle;
+                             window = (0, Instant::now() + RATE_WINDOW);
++                            if self.options.report_progress {
++                                let _ = self.events.try_send(ReceiverEvent::UploadStarted {
++                                    id,
++                                    total_bytes: ask_total_bytes.or(upload_content_len),
++                                });
++                            }
++                        }
++                        Err(e) => {
++                            return self.fail(&mut tls, id, e).await;
+                         }
+-                        Err(e) => return self.fail(&mut tls, id, e).await,
+                     },
+                     Event::CreateDir(path) => {
+                         if let Err(e) = staging.as_mut().unwrap().create_dir(&path).await {
+@@ -375,11 +434,38 @@ impl Task {
+                         if let Err(e) = staging.as_mut().unwrap().create_file(&path).await {
+                             return self.fail(&mut tls, id, e).await;
+                         }
++                        if ask_total_bytes.is_none()
++                            && offered_file_count == 1
++                            && cpio_single_total.is_none()
++                            && let Some(sz) = conn.current_entry_size()
++                        {
++                            cpio_single_total = Some(sz);
++                        }
+                     }
+                     Event::Data(data) => {
+                         if let Err(e) = staging.as_mut().unwrap().write(&data).await {
+                             return self.fail(&mut tls, id, e).await;
+                         }
++                        uncompressed_written += data.len() as u64;
++                        if self.options.report_progress
++                            && last_progress_emit
++                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
++                        {
++                            let (bytes_received, total_bytes) =
++                                if let Some(t) = ask_total_bytes.or(cpio_single_total) {
++                                    (uncompressed_written, Some(t))
++                                } else if let Some(t) = upload_content_len {
++                                    (compressed_received, Some(t))
++                                } else {
++                                    (uncompressed_written, None)
++                                };
++                            last_progress_emit = Some(Instant::now());
++                            let _ = self.events.try_send(ReceiverEvent::Progress {
++                                id,
++                                bytes_received,
++                                total_bytes,
++                            });
++                        }
+                     }
+                     Event::EndFile => {
+                         if let Err(e) = staging.as_mut().unwrap().end_file().await {
+@@ -387,6 +473,7 @@ impl Task {
+                         }
+                     }
+                     Event::UploadComplete => {
++                        accepted_waiting_upload = false;
+                         held.update(|s| s.busy = false);
+                         let result = staging.take().unwrap().finish().await;
+                         conn.finish_upload(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+@@ -402,6 +489,7 @@ impl Task {
+                     Event::UploadFailed(reason) => {
+                         // Dropping staging removes it and everything in it.
+                         staging = None;
++                        accepted_waiting_upload = false;
+                         held.update(|s| s.busy = false);
+                         let _ = self.events.send(ReceiverEvent::Failed { id, reason }).await;
+                     }
+@@ -418,6 +506,11 @@ impl Task {
+                         Ok(0) => {
+                             tracing::debug!(peer = %self.peer, "<- end of stream");
+                             eof = true;
++                            if accepted_waiting_upload && staging.is_none() {
++                                accepted_waiting_upload = false;
++                                held.update(|s| s.busy = false);
++                                let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
++                            }
+                             conn.receive_eof();
+                         }
+                         Ok(n) => {
+@@ -425,8 +518,16 @@ impl Task {
+                                 tracing::debug!(peer = %self.peer, "<- {}", first_line(&buf[..n]));
+                             }
+                             let now = Instant::now();
+-                            idle = now + idle_timeout;
++                            let active_idle = if staging.is_some() {
++                                self.options.upload_idle_timeout.unwrap_or(idle_timeout)
++                            } else if accepted_waiting_upload {
++                                self.options.post_accept_timeout.unwrap_or(idle_timeout)
++                            } else {
++                                idle_timeout
++                            };
++                            idle = now + active_idle;
+                             if staging.is_some() {
++                                compressed_received += n as u64;
+                                 window.0 += n as u64;
+                                 if now >= window.1 {
+                                     if window.0 < MIN_UPLOAD_BYTES {
+@@ -443,8 +544,7 @@ impl Task {
+                         Err(e) => {
+                             if prompting {
+                                 let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+-                            }
+-                            if staging.is_some() {
++                            } else if accepted_waiting_upload || staging.is_some() {
+                                 let _ = self.events.send(ReceiverEvent::Failed { id, reason: e.to_string() }).await;
+                             }
+                             return Err(e);
+@@ -460,6 +560,12 @@ impl Task {
+                     conn.timeout();
+                 }
+                 () = sleep_until(idle), if !prompting && timer.is_none() => {
++                    if accepted_waiting_upload || staging.is_some() {
++                        let _ = self.events.send(ReceiverEvent::Failed {
++                            id,
++                            reason: "timed out waiting for sender".into(),
++                        }).await;
++                    }
+                     return Err(io::ErrorKind::TimedOut.into());
+                 }
+                 reply = async { answer.as_mut().unwrap().await }, if prompting => {
+@@ -468,11 +574,18 @@ impl Task {
+                     let reply = reply.unwrap_or(Answer::Decline);
+                     if reply == Answer::Decline {
+                         held.update(|s| s.busy = false);
++                    } else if offered_file_count > 0 {
++                        accepted_waiting_upload = true;
+                     }
+                     conn.answer(reply);
+                     // The prompt's time doesn't count: the sender gets the
+-                    // whole idle time for its `/Upload`.
+-                    idle = Instant::now() + idle_timeout;
++                    // whole post-accept time for its `/Upload` (including video preparation).
++                    let next_idle = if accepted_waiting_upload {
++                        self.options.post_accept_timeout.unwrap_or(idle_timeout)
++                    } else {
++                        idle_timeout
++                    };
++                    idle = Instant::now() + next_idle;
+                 }
+             }
+         }
+diff --git a/crates/owly-airdrop/src/driver/sender.rs b/crates/owly-airdrop/src/driver/sender.rs
+index 7d8ec46..821808a 100644
+--- a/crates/owly-airdrop/src/driver/sender.rs
++++ b/crates/owly-airdrop/src/driver/sender.rs
+@@ -31,7 +31,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+ const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
+ /// A write the receiver doesn't take in this long fails the transfer, so a
+ /// receiver that stops reading can't hold the sender forever (SEC-10).
+-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
++const WRITE_TIMEOUT: Duration = Duration::from_secs(90);
+ 
+ /// What to send.
+ #[derive(Debug, Clone)]
+diff --git a/crates/owly-airdrop/src/proto/archive/mod.rs b/crates/owly-airdrop/src/proto/archive/mod.rs
+index 7137298..5c4b84d 100644
+--- a/crates/owly-airdrop/src/proto/archive/mod.rs
++++ b/crates/owly-airdrop/src/proto/archive/mod.rs
+@@ -81,6 +81,7 @@ pub struct Unpacker {
+     decoded: u64,
+     /// Most decompressed bytes, headers included (SEC-3).
+     max_decoded: u64,
++    current_entry_size: u64,
+ }
+ 
+ impl Unpacker {
+@@ -102,6 +103,7 @@ impl Unpacker {
+             writing: None,
+             decoded: 0,
+             max_decoded: limits.max_total.saturating_add(overhead),
++            current_entry_size: 0,
+         }
+     }
+ 
+@@ -109,6 +111,10 @@ impl Unpacker {
+         self.cpio.is_done()
+     }
+ 
++    pub fn current_entry_size(&self) -> u64 {
++        self.current_entry_size
++    }
++
+     /// Takes compressed bytes from the start of `input`. Returns how many it
+     /// used and the next step, or `None` if it needs more input.
+     pub fn next(&mut self, input: &[u8]) -> Result<(usize, Option<Unpacked>), Error> {
+@@ -129,6 +135,7 @@ impl Unpacker {
+                         Item::Dir(path) => Some(Unpacked::Dir(path)),
+                         Item::File(path) => {
+                             self.writing = Some(true);
++                            self.current_entry_size = entry.size;
+                             Some(Unpacked::File(path))
+                         }
+                         Item::Skip => {
+diff --git a/crates/owly-airdrop/src/proto/receiver.rs b/crates/owly-airdrop/src/proto/receiver.rs
+index d958b35..0b1116a 100644
+--- a/crates/owly-airdrop/src/proto/receiver.rs
++++ b/crates/owly-airdrop/src/proto/receiver.rs
+@@ -178,6 +178,7 @@ pub struct Connection {
+     state: State,
+     slots: Slots,
+     events: VecDeque<Event>,
++    upload_content_length: Option<u64>,
+ }
+ 
+ impl Connection {
+@@ -189,6 +190,7 @@ impl Connection {
+             state: State::Head,
+             slots: Slots::default(),
+             events: VecDeque::new(),
++            upload_content_length: None,
+         }
+     }
+ 
+@@ -196,6 +198,19 @@ impl Connection {
+         matches!(self.state, State::Closed) && self.events.is_empty()
+     }
+ 
++    pub fn upload_content_length(&self) -> Option<u64> {
++        self.upload_content_length
++    }
++
++    pub fn current_entry_size(&self) -> Option<u64> {
++        if let State::Upload(up) = &self.state {
++            let sz = up.unpacker.current_entry_size();
++            (sz > 0).then_some(sz)
++        } else {
++            None
++        }
++    }
++
+     /// Bytes from the peer.
+     pub fn receive(&mut self, data: &[u8]) {
+         if !matches!(self.state, State::Closed) {
+@@ -590,6 +605,10 @@ impl Connection {
+                 is_directory: f.is_directory,
+             })
+             .collect();
++        let upload_content_length = match head.body {
++            http::BodyKind::Length(n) if n > 0 => Some(n),
++            _ => None,
++        };
+         let config = self.config.clone();
+         let limits = &config.limits;
+         let decoder = match BodyDecoder::new(head.body, limits.max_upload_body, &limits.http) {
+@@ -603,6 +622,7 @@ impl Connection {
+                 return;
+             }
+         };
++        self.upload_content_length = upload_content_length;
+         self.slots.upload = true;
+         // UP-3.
+         if head.expect_continue {
+diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
+index c7d9627..9ee19a6 100644
+--- a/crates/owly-cli/src/airdrop.rs
++++ b/crates/owly-cli/src/airdrop.rs
+@@ -9,10 +9,11 @@
+ //! API says.
+ 
+ use std::collections::BTreeSet;
+-use std::io;
++use std::io::{self, Write};
+ use std::net::{Ipv6Addr, SocketAddrV6};
+ use std::path::PathBuf;
+ use std::process::ExitCode;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::time::Duration;
+ 
+ use owly_airdrop::driver::mdns::Mdns;
+@@ -49,6 +50,130 @@ const DEFAULT_REANNOUNCE_SECS: u64 = 3;
+ const PERIODIC_BURST_COUNT: u32 = 3;
+ const PERIODIC_BURST_INTERVAL: Duration = Duration::from_millis(350);
+ const PEERS_POLL_INTERVAL: Duration = Duration::from_millis(250);
++const RX_STATUS_FILE: &str = "/data/local/tmp/awdl/rx_status.tsv";
++const TX_STATUS_FILE: &str = "/data/local/tmp/awdl/tx_status.tsv";
++static STATUS_SEQ: AtomicU64 = AtomicU64::new(1);
++
++fn clean_tsv(s: &str) -> String {
++    s.chars()
++        .map(|c| match c {
++            '\t' | '\r' | '\n' => ' ',
++            c if c.is_control() => ' ',
++            c => c,
++        })
++        .collect::<String>()
++        .trim()
++        .to_string()
++}
++
++fn write_status_tsv(
++    path: &str,
++    stage: &str,
++    done: u64,
++    total: u64,
++    peer: &str,
++    file: &str,
++    detail: &str,
++) {
++    let p = std::path::Path::new(path);
++    let Some(parent) = p.parent() else {
++        return;
++    };
++    if !parent.is_dir() {
++        return;
++    }
++    let seq = STATUS_SEQ.fetch_add(1, Ordering::Relaxed);
++    let pid = std::process::id();
++    let peer_clean = {
++        let c = clean_tsv(peer);
++        if c.is_empty() { "Unknown".to_string() } else { c }
++    };
++    let file_clean = {
++        let c = clean_tsv(file);
++        if c.is_empty() { "file".to_string() } else { c }
++    };
++    let detail_clean = clean_tsv(detail);
++    let line = format!(
++        "{pid}-{seq}\t{stage}\t{done}\t{total}\t{peer_clean}\t{file_clean}\t{detail_clean}\n"
++    );
++    let tmp_name = format!(
++        ".{}.tmp.{pid}",
++        p.file_name().and_then(|n| n.to_str()).unwrap_or("status")
++    );
++    let tmp = parent.join(tmp_name);
++    if std::fs::write(&tmp, line).is_ok() {
++        let _ = std::fs::rename(&tmp, p);
++    }
++}
++
++fn format_sender_display(ask: &owly_airdrop::proto::messages::AskRequest) -> String {
++    let comp = ask.sender_computer_name.trim();
++    let model = ask.sender_model_name.trim();
++    if !comp.is_empty() && !model.is_empty() {
++        format!("{comp} ({model})")
++    } else if !comp.is_empty() {
++        comp.to_string()
++    } else if !model.is_empty() {
++        model.to_string()
++    } else {
++        "Unknown".to_string()
++    }
++}
++
++fn format_offer_summary(ask: &owly_airdrop::proto::messages::AskRequest) -> (String, String, u64) {
++    let comp = ask.sender_computer_name.trim();
++    let model = ask.sender_model_name.trim();
++    let header = match (comp.is_empty(), model.is_empty()) {
++        (false, false) => format!("\"{comp}\" (\"{model}\") wants to send:"),
++        (false, true) => format!("\"{comp}\" wants to send:"),
++        (true, false) => format!("\"{model}\" wants to send:"),
++        (true, true) => "Incoming wants to send:".to_string(),
++    };
++    match &ask.offer {
++        Offer::Files(files) => {
++            let total: u64 = if !files.is_empty()
++                && files.iter().all(|f| f.is_directory || f.size.unwrap_or(0) > 0)
++            {
++                files.iter().filter_map(|f| f.size).sum()
++            } else {
++                0
++            };
++            let first = files
++                .first()
++                .map(|f| f.name.as_str())
++                .unwrap_or("file")
++                .to_string();
++            let summary_files = match files.len() {
++                0 => "files".to_string(),
++                1 => first.clone(),
++                2 => format!("{}, {}", files[0].name, files[1].name),
++                n => format!("{}, {} (+{} more)", files[0].name, files[1].name, n - 2),
++            };
++            let short_file = if files.len() > 1 {
++                format!("{first} (+{} more)", files.len() - 1)
++            } else {
++                first
++            };
++            (short_file, format!("{header} {summary_files}"), total)
++        }
++        Offer::Urls(urls) => {
++            let first = urls
++                .first()
++                .map(String::as_str)
++                .unwrap_or("Link")
++                .to_string();
++            (first.clone(), format!("{header} {first}"), 0)
++        }
++    }
++}
++
++struct ActiveRx {
++    id: u64,
++    sender: String,
++    file: String,
++    total_bytes: u64,
++    offer_summary: String,
++}
+ 
+ /// Where and as whom: the flags every AirDrop command takes.
+ #[derive(clap::Args)]
+@@ -230,14 +355,64 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+         ),
+         _ => return Err(io::Error::other("give either files or --url, not both")),
+     };
++    let payload_label = match &payload {
++        Payload::Urls(urls) => urls.first().cloned().unwrap_or_else(|| "Link".to_string()),
++        Payload::Files(paths) => {
++            let first = paths
++                .first()
++                .and_then(|p| p.file_name())
++                .and_then(|n| n.to_str())
++                .unwrap_or("file");
++            if paths.len() > 1 {
++                format!("{first} (+{} more)", paths.len() - 1)
++            } else {
++                first.to_string()
++            }
++        }
++    };
++    let initial_peer = to.as_deref().or(mac.as_deref()).unwrap_or("Device");
++    write_status_tsv(
++        TX_STATUS_FILE,
++        "preparing",
++        0,
++        0,
++        initial_peer,
++        &payload_label,
++        "Searching for device...",
++    );
++
+     let _advert = advertise(no_ble).await;
+-    let sender = Sender::new(sender::Config::new(name, random_service_id()?))?;
++    let mut sender_cfg = sender::Config::new(name, random_service_id()?);
++    sender_cfg.ask_timeout = Duration::from_secs(45);
++    let sender = Sender::new(sender_cfg)?;
+     let target = match mac {
+         Some(mac) => {
+             let peer_ip = parse_mac(&mac)?.link_local();
+             let (addr, receiver) = knock_ports(&sender, peer_ip, iface.index, Duration::from_secs(seconds))
+-                .await?
+-                .ok_or_else(|| io::Error::other("the receiver at that address doesn't list us"))?;
++                .await
++                .inspect_err(|e| {
++                    write_status_tsv(
++                        TX_STATUS_FILE,
++                        "failed",
++                        0,
++                        0,
++                        &mac,
++                        &payload_label,
++                        &e.to_string(),
++                    );
++                })?
++                .ok_or_else(|| {
++                    write_status_tsv(
++                        TX_STATUS_FILE,
++                        "failed",
++                        0,
++                        0,
++                        &mac,
++                        &payload_label,
++                        "the receiver at that address doesn't list us",
++                    );
++                    io::Error::other("the receiver at that address doesn't list us")
++                })?;
+             Listed {
+                 instance: mac,
+                 name: receiver.computer_name,
+@@ -262,35 +437,111 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+                 to.as_deref(),
+                 Duration::from_secs(seconds),
+             )
+-            .await?
++            .await
++            .inspect_err(|e| {
++                write_status_tsv(
++                    TX_STATUS_FILE,
++                    "failed",
++                    0,
++                    0,
++                    initial_peer,
++                    &payload_label,
++                    &e.to_string(),
++                );
++            })?
+         }
+     };
+     eprintln!("sending to {:?} at {}", target.name, target.addr);
++    write_status_tsv(
++        TX_STATUS_FILE,
++        "asking",
++        0,
++        0,
++        &target.name,
++        &payload_label,
++        "Waiting for acceptance...",
++    );
+     let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
++    let tx_peer = target.name.clone();
++    let tx_file = payload_label.clone();
+     let printer = tokio::spawn(async move {
++        let mut last_status = Option::<tokio::time::Instant>::None;
+         while let Some(event) = updates.recv().await {
+             match event {
+-                Event::Accepted => eprintln!("accepted"),
+-                Event::Progress(p) => eprint!("\r{} / {} bytes", p.sent, p.total),
++                Event::Accepted => {
++                    eprintln!("accepted");
++                    write_status_tsv(TX_STATUS_FILE, "sending", 0, 0, &tx_peer, &tx_file, "");
++                }
++                Event::Progress(p) => {
++                    eprint!("\r{} / {} bytes", p.sent, p.total);
++                    let should_write = p.sent >= p.total
++                        || last_status
++                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
++                    if should_write {
++                        last_status = Some(tokio::time::Instant::now());
++                        write_status_tsv(
++                            TX_STATUS_FILE,
++                            "sending",
++                            p.sent,
++                            p.total,
++                            &tx_peer,
++                            &tx_file,
++                            "",
++                        );
++                    }
++                }
+             }
+         }
+         eprintln!();
+     });
+     let outcome = sender
+         .send(target.addr, &payload, target.flags, Some(events))
+-        .await?;
++        .await
++        .inspect_err(|e| {
++            write_status_tsv(
++                TX_STATUS_FILE,
++                "failed",
++                0,
++                0,
++                &target.name,
++                &payload_label,
++                &e.to_string(),
++            );
++        })?;
+     let _ = printer.await;
+     Ok(match outcome {
+         Outcome::Delivered => {
++            write_status_tsv(TX_STATUS_FILE, "done", 1, 1, &target.name, &payload_label, "");
+             println!("delivered");
++            let _ = io::stdout().flush();
+             ExitCode::SUCCESS
+         }
+         Outcome::Declined => {
++            write_status_tsv(
++                TX_STATUS_FILE,
++                "declined",
++                0,
++                0,
++                &target.name,
++                &payload_label,
++                "Declined",
++            );
+             println!("declined");
++            let _ = io::stdout().flush();
+             ExitCode::from(1)
+         }
+         Outcome::Failed(reason) => {
++            write_status_tsv(
++                TX_STATUS_FILE,
++                "failed",
++                0,
++                0,
++                &target.name,
++                &payload_label,
++                &reason,
++            );
+             println!("failed: {reason}");
++            let _ = io::stdout().flush();
+             ExitCode::from(2)
+         }
+     })
+@@ -740,8 +991,13 @@ async fn run_receiver(
+     let identity = Identity::load_or_generate(&state)?;
+     let mut config = Config::new(name.clone());
+     config.model_name = "Linux".into();
++    config.ask_timeout = Duration::from_secs(30);
++    let mut opts = Options::new(config, dir);
++    opts.post_accept_timeout = Some(Duration::from_secs(300));
++    opts.upload_idle_timeout = Some(Duration::from_secs(180));
++    opts.report_progress = true;
+     let addr = SocketAddrV6::new(iface.addr, port, 0, iface.index);
+-    let (receiver, mut events) = Receiver::bind(addr, &identity, Options::new(config, dir)).await?;
++    let (receiver, mut events) = Receiver::bind(addr, &identity, opts).await?;
+     tokio::spawn(receiver.run());
+ 
+     let service_id = random_service_id()?;
+@@ -772,76 +1028,270 @@ async fn run_receiver(
+     peer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+     peer_poll.tick().await;
+ 
++    write_status_tsv(RX_STATUS_FILE, "idle", 0, 0, "Unknown", "file", "");
+     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
++    let mut stdin_open = !accept;
++    let mut pending_ask: Option<(owly_airdrop::driver::receiver::Request, tokio::time::Instant)> =
++        None;
++    let mut active_rx: Option<ActiveRx> = None;
++    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
++        .map_err(io::Error::other)?;
++
+     loop {
+-        let event = tokio::select! {
+-            event = events.recv() => event,
+-            _ = peer_poll.tick(), if registration.is_some() => {
+-                let current = read_peer_lines(STANDALONE_PEERS_FILE);
+-                if let Some(reg) = &registration
+-                    && current.iter().any(|p| !known_peers.contains(p))
+-                {
+-                    reg.announce_now();
+-                }
+-                known_peers = current;
+-                continue;
+-            }
+-            _ = tokio::signal::ctrl_c() => return Ok(ExitCode::SUCCESS),
+-        };
+-        let Some(event) = event else {
+-            return Ok(ExitCode::SUCCESS);
+-        };
+-        match event {
+-            ReceiverEvent::Discovered { peer, .. } => eprintln!("seen by {peer}"),
+-            ReceiverEvent::Request(request) => {
+-                // SEC-4: everything here is the sender's; {:?} escapes it.
+-                eprintln!(
+-                    "{:?} ({:?}) wants to send:",
+-                    request.ask.sender_computer_name, request.ask.sender_model_name
+-                );
+-                match &request.ask.offer {
+-                    Offer::Files(files) => {
+-                        for f in files {
+-                            eprintln!(
+-                                "  {:?} {} {}",
+-                                f.name,
+-                                f.file_type,
+-                                f.size.map(|s| format!("{s} bytes")).unwrap_or_default()
++        tokio::select! {
++            event = events.recv() => {
++                let Some(event) = event else {
++                    write_status_tsv(RX_STATUS_FILE, "idle", 0, 0, "Unknown", "file", "");
++                    return Ok(ExitCode::SUCCESS);
++                };
++                match event {
++                    ReceiverEvent::Discovered { peer, .. } => eprintln!("seen by {peer}"),
++                    ReceiverEvent::Request(request) => {
++                        // SEC-4: everything here is the sender's; {:?} escapes it.
++                        eprintln!(
++                            "{:?} ({:?}) wants to send:",
++                            request.ask.sender_computer_name, request.ask.sender_model_name
++                        );
++                        match &request.ask.offer {
++                            Offer::Files(files) => {
++                                for f in files {
++                                    eprintln!(
++                                        "  {:?} {} {}",
++                                        f.name,
++                                        f.file_type,
++                                        f.size.map(|s| format!("{s} bytes")).unwrap_or_default()
++                                    );
++                                }
++                            }
++                            Offer::Urls(urls) => {
++                                for u in urls {
++                                    eprintln!("  {u:?}");
++                                }
++                            }
++                        }
++                        let req_id = request.id;
++                        let sender_disp = format_sender_display(&request.ask);
++                        let (short_file, offer_summary, total_bytes) = format_offer_summary(&request.ask);
++                        active_rx = Some(ActiveRx {
++                            id: req_id,
++                            sender: sender_disp.clone(),
++                            file: short_file.clone(),
++                            total_bytes,
++                            offer_summary: offer_summary.clone(),
++                        });
++                        if accept {
++                            write_status_tsv(
++                                RX_STATUS_FILE,
++                                "preparing",
++                                0,
++                                total_bytes,
++                                &sender_disp,
++                                &short_file,
++                                "Preparing...",
+                             );
++                            request.accept();
++                        } else {
++                            if let Some((old_req, _)) = pending_ask.take() {
++                                old_req.decline();
++                            }
++                            eprint!("accept? [y/N] ");
++                            let _ = io::stderr().flush();
++                            write_status_tsv(
++                                RX_STATUS_FILE,
++                                "asking",
++                                0,
++                                total_bytes,
++                                &sender_disp,
++                                &short_file,
++                                &offer_summary,
++                            );
++                            pending_ask = Some((
++                                request,
++                                tokio::time::Instant::now() + Duration::from_secs(30),
++                            ));
+                         }
+                     }
+-                    Offer::Urls(urls) => {
+-                        for u in urls {
+-                            eprintln!("  {u:?}");
++                    ReceiverEvent::Withdrawn { id } => {
++                        eprintln!("the request was withdrawn");
++                        if pending_ask.as_ref().is_some_and(|(r, _)| r.id == id) {
++                            pending_ask = None;
++                        }
++                        if active_rx.as_ref().is_some_and(|x| x.id == id) {
++                            let x = active_rx.take().unwrap();
++                            write_status_tsv(RX_STATUS_FILE, "withdrawn", 0, 0, &x.sender, &x.file, "");
++                        }
++                    }
++                    ReceiverEvent::UploadStarted { id, total_bytes } => {
++                        if let Some(x) = active_rx.as_mut().filter(|x| x.id == id) {
++                            if let Some(t) = total_bytes
++                                && x.total_bytes == 0
++                            {
++                                x.total_bytes = t;
++                            }
++                            write_status_tsv(
++                                RX_STATUS_FILE,
++                                "receiving",
++                                0,
++                                x.total_bytes,
++                                &x.sender,
++                                &x.file,
++                                "",
++                            );
++                        }
++                    }
++                    ReceiverEvent::Progress {
++                        id,
++                        bytes_received,
++                        total_bytes,
++                    } => {
++                        if let Some(x) = active_rx.as_mut().filter(|x| x.id == id) {
++                            if let Some(t) = total_bytes {
++                                x.total_bytes = t;
++                            }
++                            write_status_tsv(
++                                RX_STATUS_FILE,
++                                "receiving",
++                                bytes_received,
++                                x.total_bytes,
++                                &x.sender,
++                                &x.file,
++                                "",
++                            );
++                        }
++                    }
++                    // SEC-4: shown, never opened.
++                    ReceiverEvent::Urls { id, urls } => {
++                        for u in &urls {
++                            println!("{u:?}");
++                        }
++                        let _ = io::stdout().flush();
++                        eprintln!("delivered ({} url(s))", urls.len());
++                        if active_rx.as_ref().is_some_and(|x| x.id == id) {
++                            let x = active_rx.take().unwrap();
++                            write_status_tsv(RX_STATUS_FILE, "done", 1, 1, &x.sender, &x.file, "");
++                        }
++                    }
++                    ReceiverEvent::Received { id, paths } => {
++                        for p in &paths {
++                            println!("{}", p.display());
++                        }
++                        let _ = io::stdout().flush();
++                        eprintln!("delivered ({} item(s))", paths.len());
++                        if active_rx.as_ref().is_some_and(|x| x.id == id) {
++                            let x = active_rx.take().unwrap();
++                            let done_bytes = x.total_bytes;
++                            write_status_tsv(
++                                RX_STATUS_FILE,
++                                "done",
++                                done_bytes,
++                                done_bytes,
++                                &x.sender,
++                                &x.file,
++                                "",
++                            );
++                        }
++                    }
++                    ReceiverEvent::Failed { id, reason } => {
++                        eprintln!("transfer failed: {reason}");
++                        if pending_ask.as_ref().is_some_and(|(r, _)| r.id == id) {
++                            pending_ask = None;
++                        }
++                        if active_rx.as_ref().is_some_and(|x| x.id == id) {
++                            let x = active_rx.take().unwrap();
++                            write_status_tsv(
++                                RX_STATUS_FILE,
++                                "failed",
++                                0,
++                                0,
++                                &x.sender,
++                                &x.file,
++                                &reason,
++                            );
+                         }
+                     }
+                 }
+-                if accept {
+-                    request.accept();
+-                    continue;
+-                }
+-                eprint!("accept? [y/N] ");
+-                // ASK-2: the receiver declines by itself after 15 s.
+-                let answer = tokio::time::timeout(Duration::from_secs(15), stdin.next_line()).await;
+-                match answer {
+-                    Ok(Ok(Some(line))) if line.trim().eq_ignore_ascii_case("y") => request.accept(),
+-                    Ok(_) => request.decline(),
+-                    Err(_) => eprintln!("\ntimed out"),
++            }
++            line = stdin.next_line(), if stdin_open => {
++                match line {
++                    Ok(Some(text)) => {
++                        if let Some((req, _)) = pending_ask.take() {
++                            if text.trim().eq_ignore_ascii_case("y") {
++                                eprintln!("accepted");
++                                if let Some(x) = active_rx.as_ref().filter(|x| x.id == req.id) {
++                                    write_status_tsv(
++                                        RX_STATUS_FILE,
++                                        "preparing",
++                                        0,
++                                        x.total_bytes,
++                                        &x.sender,
++                                        &x.file,
++                                        "Preparing...",
++                                    );
++                                }
++                                req.accept();
++                            } else {
++                                eprintln!("declined");
++                                if active_rx.as_ref().is_some_and(|x| x.id == req.id) {
++                                    let x = active_rx.take().unwrap();
++                                    write_status_tsv(
++                                        RX_STATUS_FILE,
++                                        "declined",
++                                        0,
++                                        0,
++                                        &x.sender,
++                                        &x.file,
++                                        &x.offer_summary,
++                                    );
++                                }
++                                req.decline();
++                            }
++                        }
++                    }
++                    Ok(None) | Err(_) => {
++                        stdin_open = false;
++                    }
+                 }
+             }
+-            ReceiverEvent::Withdrawn { .. } => eprintln!("the request was withdrawn"),
+-            // SEC-4: shown, never opened.
+-            ReceiverEvent::Urls { urls, .. } => {
+-                for u in urls {
+-                    println!("{u:?}");
++            () = async {
++                match &pending_ask {
++                    Some((_, dl)) => tokio::time::sleep_until(*dl).await,
++                    None => std::future::pending().await,
++                }
++            }, if pending_ask.is_some() => {
++                if let Some((req, _)) = pending_ask.take() {
++                    eprintln!("\ntimed out");
++                    if active_rx.as_ref().is_some_and(|x| x.id == req.id) {
++                        let x = active_rx.take().unwrap();
++                        write_status_tsv(
++                            RX_STATUS_FILE,
++                            "withdrawn",
++                            0,
++                            0,
++                            &x.sender,
++                            &x.file,
++                            "Timed out",
++                        );
++                    }
++                    req.decline();
+                 }
+             }
+-            ReceiverEvent::Received { paths, .. } => {
+-                for p in paths {
+-                    println!("{}", p.display());
++            _ = peer_poll.tick(), if registration.is_some() => {
++                let current = read_peer_lines(STANDALONE_PEERS_FILE);
++                if let Some(reg) = &registration
++                    && current.iter().any(|p| !known_peers.contains(p))
++                {
++                    reg.announce_now();
+                 }
++                known_peers = current;
++            }
++            _ = tokio::signal::ctrl_c() => {
++                write_status_tsv(RX_STATUS_FILE, "idle", 0, 0, "Unknown", "file", "");
++                return Ok(ExitCode::SUCCESS);
++            }
++            _ = term.recv() => {
++                write_status_tsv(RX_STATUS_FILE, "idle", 0, 0, "Unknown", "file", "");
++                return Ok(ExitCode::SUCCESS);
+             }
+-            ReceiverEvent::Failed { reason, .. } => eprintln!("transfer failed: {reason}"),
+         }
+     }
+ }

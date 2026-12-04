@@ -54,6 +54,12 @@ NOW_SECS=0
 # Tracks whether we have broadcast ACTION_TRANSFER_PROGRESS for the current auto-mode receive.
 # Cleared when receive.log resets or terminal outcome is detected.
 last_auto_offer_key=""
+# Ask-mode live activity tracking: "" | asking | transfer
+ask_state=""
+ask_sender=""
+ask_file=""
+last_state_json=""
+_xfer_last_bcast=0
 
 # ── Transfer progress tracking ────────────────────────────────────────────────
 # State for real-time staging-file progress polling (0.4 s cadence).
@@ -95,10 +101,22 @@ broadcast_incoming_request() {
 }
 
 broadcast_state_changed() {
+  _st="$(cat "$STATE_FILE" 2>/dev/null)"
   am broadcast \
     -a com.th0rgal.razrairdrop.ACTION_STATE_CHANGED \
     -n com.th0rgal.razrairdrop/.AirDropBroadcastReceiver \
-    -f 0x01000020 >/dev/null 2>&1 || true
+    -f 0x01000020 \
+    --es state "$_st" </dev/null >/dev/null 2>&1 || true
+}
+
+# Push state.json to the app only when it actually changed (keeps the UI live
+# without the app having to poll through su).
+push_state_if_changed() {
+  _cur="$(cat "$STATE_FILE" 2>/dev/null)"
+  if [ -n "$_cur" ] && [ "$_cur" != "$last_state_json" ]; then
+    last_state_json="$_cur"
+    broadcast_state_changed
+  fi
 }
 
 # Broadcast transfer progress for auto-mode receiving (and done/hide states).
@@ -326,8 +344,10 @@ poll_transfer_progress() {
     _detail="$_cur_label"
   fi
 
-  if [ "$pct" != "$_xfer_last_pct" ] || [ "$_xfer_active" = "1" ]; then
+  update_now_secs
+  if [ "$pct" != "$_xfer_last_pct" ] || [ $((NOW_SECS - _xfer_last_bcast)) -ge 2 ]; then
     _xfer_last_pct="$pct"
+    _xfer_last_bcast="$NOW_SECS"
     broadcast_transfer_progress "$_xfer_sender" "$_xfer_file" "transfer" "$pct" "$_detail"
   fi
 }
@@ -504,8 +524,12 @@ check_incoming_prompt() {
       # Extract sender from offer_header for name caching (Fix #5)
       _ask_sender="$(printf '%s' "$offer_header" | sed 's/[[:space:]]*wants[[:space:]]*to[[:space:]]*send[[:space:]]*:.*//i; s/^[[:space:]]*//; s/[[:space:]]*$//')"
       record_peer_name "$_ask_sender"
+      ask_state="asking"
+      ask_sender="$_ask_sender"
+      ask_file="$(printf '%s' "$offer_files" | sed 's/,.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+      rm -f "$RUN_DIR/last_answer"
       printf '%s\n' "$summary" > "$PENDING_FILE"
-      chmod 0644 "$PENDING_FILE" 2>/dev/null || true
+      chmod 0600 "$PENDING_FILE" 2>/dev/null || true
       "$CTL" status >/dev/null 2>&1 || true
       echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] incoming prompt #$prompt_num: $summary"
       broadcast_incoming_request "$summary"
@@ -536,15 +560,22 @@ check_incoming_prompt() {
 
   # ── Terminal outcome for a known auto-mode receive: flip island to done/hide ──
   else
-    if [ -n "$last_auto_offer_key" ] && [ -n "$terminal_line" ]; then
+    if { [ -n "$last_auto_offer_key" ] || [ -n "$ask_state" ]; } && [ -n "$terminal_line" ]; then
+      _t_sender="${_xfer_sender:-$ask_sender}"
+      _t_file="${_xfer_file:-$ask_file}"
+      [ -n "$ask_state" ] && { _t_sender="$ask_sender"; _t_file="$ask_file"; }
       if printf '%s\n' "$terminal_line" | grep -qi 'delivered'; then
-        echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] auto-mode delivered — island done"
-        broadcast_transfer_progress "" "" "done" "100" ""
-      else
-        echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] auto-mode terminal (hide): $terminal_line"
+        echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] receive delivered -> island done"
+        broadcast_transfer_progress "$_t_sender" "$_t_file" "done" "100" ""
+      elif printf '%s\n' "$terminal_line" | grep -qiE 'declined|withdrawn'; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] receive ended (hide): $terminal_line"
         broadcast_transfer_progress "" "" "hide" "-1" ""
+      else
+        echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] receive failed: $terminal_line"
+        broadcast_transfer_progress "$_t_sender" "$_t_file" "failed" "-1" "$(printf '%s' "$terminal_line" | sed 's/.*accept? \[y\/N\][[:space:]]*//' | cut -c1-120)"
       fi
       last_auto_offer_key=""
+      ask_state=""
       _xfer_active=0
       _xfer_last_pct=-1
     fi
@@ -557,16 +588,43 @@ check_incoming_prompt() {
   fi
 }
 
+# Ask mode: airdropctl accept/decline writes $RUN_DIR/last_answer; switch the
+# live activity to "receiving" (with progress) or hide it.
+check_ask_answer() {
+  [ "$ask_state" = "asking" ] || return 0
+  [ -f "$RUN_DIR/last_answer" ] || return 0
+  _ans="$(cat "$RUN_DIR/last_answer" 2>/dev/null)"
+  rm -f "$RUN_DIR/last_answer"
+  case "$_ans" in
+    y*|Y*)
+      ask_state="transfer"
+      _xfer_active=1
+      _xfer_sender="$ask_sender"
+      _xfer_file="$ask_file"
+      _xfer_last_pct=-1
+      _xfer_total_bytes="$(parse_total_bytes_from_log "$RX_LOG")"
+      echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] ask-mode accepted: sender='$ask_sender' file='$ask_file' total=$_xfer_total_bytes"
+      broadcast_transfer_progress "$ask_sender" "$ask_file" "transfer" "-1" ""
+      ;;
+    *)
+      ask_state=""
+      broadcast_transfer_progress "" "" "hide" "-1" ""
+      ;;
+  esac
+}
+
 echo "$(date '+%Y-%m-%d %H:%M:%S') [airdropd] started pid=$$ (auto-off=${DISCOVERABLE_TIMEOUT_SECS}s)"
 tick=0
 while true; do
   # Refresh state.json every ~2 seconds (10 * 0.2s)
   if [ $((tick % 10)) -eq 0 ]; then
     "$CTL" status >/dev/null 2>&1 || true
+    push_state_if_changed
   fi
   # Check incoming Ask-mode prompt every ~0.4s for snappy heads-up popups
   if [ $((tick % 2)) -eq 0 ]; then
     check_incoming_prompt
+    check_ask_answer
     poll_transfer_progress
   fi
   # Enforce idle discoverable auto-off every ~1s

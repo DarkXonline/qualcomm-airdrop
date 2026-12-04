@@ -45,14 +45,16 @@ fi
 
 # 1b. Install bundled companion APK once if not yet installed
 if [ -f "$MODDIR/xiaomi15-airdrop.apk" ] && [ ! -f "$CFG_DIR/.apk_installed" ]; then
-  if ! pm list packages com.th0rgal.razrairdrop 2>/dev/null | grep -q 'com.th0rgal.razrairdrop'; then
-    log "Installing bundled xiaomi15-airdrop.apk"
-    if pm install -r "$MODDIR/xiaomi15-airdrop.apk" >> "$LOG" 2>&1; then
-      touch "$CFG_DIR/.apk_installed"
-    fi
-  else
-    touch "$CFG_DIR/.apk_installed"
-  fi
+  log "Installing/updating bundled xiaomi15-airdrop.apk"
+  out="$(pm install -r "$MODDIR/xiaomi15-airdrop.apk" 2>&1)"
+  echo "$out" >> "$LOG"
+  case "$out" in
+    *Success*) touch "$CFG_DIR/.apk_installed" ;;
+    *UPDATE_INCOMPATIBLE*|*signatures*)
+      pm uninstall com.th0rgal.razrairdrop >> "$LOG" 2>&1
+      pm install "$MODDIR/xiaomi15-airdrop.apk" 2>&1 | grep -q Success && touch "$CFG_DIR/.apk_installed"
+      ;;
+  esac
 fi
 
 # 2. Start the supervisor daemon (root-only; no IPC exposed to apps)

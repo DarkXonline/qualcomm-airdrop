@@ -154,7 +154,10 @@ is_softap_active() {
 }
 
 notify_app_state() {
-  am broadcast -a com.th0rgal.razrairdrop.ACTION_STATE_CHANGED -p com.th0rgal.razrairdrop >/dev/null 2>&1 || true
+  _st="$(cat "$STATE_FILE" 2>/dev/null)"
+  am broadcast -a com.th0rgal.razrairdrop.ACTION_STATE_CHANGED \
+    -n com.th0rgal.razrairdrop/.AirDropBroadcastReceiver -f 0x01000020 \
+    --es state "$_st" </dev/null >/dev/null 2>&1 || true
 }
 
 log_load() {
@@ -255,7 +258,7 @@ capture_kernel_log() {
 
 clear_marker_later() {
   # If the phone survives 90 s with the swapped driver, drop the boot-loop marker.
-  nohup sh -c "sleep 90; rm -f '$LOAD_MARKER'" >/dev/null 2>&1 &
+  nohup sh -c "sleep 90; rm -f '$LOAD_MARKER'" </dev/null >/dev/null 2>&1 &
 }
 
 cmd_load() {
@@ -461,7 +464,7 @@ radio_up() {
         --mac "$AWDL_MAC" \
         --name "$DEVICE_NAME" \
         --peers-file "$PEERS_FILE" \
-        >> "$RUN_DIR/standalone.log" 2>&1 &
+        </dev/null >> "$RUN_DIR/standalone.log" 2>&1 &
     echo $! > "$RUN_DIR/standalone.pid"
 
     # Wait up to 5s for awdl0 TAP interface
@@ -518,14 +521,16 @@ start_receiver() {
         --name "$DEVICE_NAME" \
         --dir "$DOWNLOAD_DIR" \
         --accept \
-        >> "$RUN_DIR/receive.log" 2>&1 &
+        </dev/null >> "$RUN_DIR/receive.log" 2>&1 &
     echo $! > "$RUN_DIR/receive.pid"
   elif [ "$mode" = "ask" ]; then
     rm -f "$RUN_DIR/receive.in"
     mkfifo "$RUN_DIR/receive.in"
     chmod 0600 "$RUN_DIR/receive.in" 2>/dev/null || true
     # Keep write-end open so owly receive blocks cleanly waiting for y/n answers
-    ( while true; do sleep 3600; done ) > "$RUN_DIR/receive.in" 2>/dev/null &
+    # Hold the FIFO open read-write (non-blocking open) so the receiver never sees EOF
+    # and no background process keeps the caller's stdout/stderr pipes open.
+    ( exec 3<>"$RUN_DIR/receive.in"; while true; do sleep 3600; done ) </dev/null >/dev/null 2>&1 &
     echo $! > "$RUN_DIR/receive.hold.pid"
 
     HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
@@ -814,6 +819,7 @@ cmd_answer() {
   ans="$1"
   if [ -p "$RUN_DIR/receive.in" ] && read_pid "$RUN_DIR/receive.pid" >/dev/null; then
     printf '%s\n' "$ans" > "$RUN_DIR/receive.in"
+    printf '%s\n' "$ans" > "$RUN_DIR/last_answer"
     rm -f "$PENDING_FILE"
     write_state
     notify_app_state

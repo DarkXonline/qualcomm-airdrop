@@ -57,13 +57,29 @@ if [ -f /data/adb/xiaomi15-airdrop/config.env ]; then
 fi
 rm -f /data/adb/xiaomi15-airdrop/.load_pending
 
+rm -f /data/adb/xiaomi15-airdrop/.apk_installed
 if [ -f "$MODPATH/xiaomi15-airdrop.apk" ] && [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
   ui_print "- Installing companion app..."
-  if pm install -r "$MODPATH/xiaomi15-airdrop.apk" >/dev/null 2>&1; then
-    ui_print "- Companion app installed"
-  else
-    ui_print "- Companion app install deferred to next boot"
-  fi
+  out="$(pm install -r "$MODPATH/xiaomi15-airdrop.apk" 2>&1)"
+  case "$out" in
+    *Success*)
+      ui_print "- Companion app installed/updated"
+      touch /data/adb/xiaomi15-airdrop/.apk_installed
+      ;;
+    *UPDATE_INCOMPATIBLE*|*signatures*)
+      ui_print "- Old app has a different signature: replacing it"
+      pm uninstall com.th0rgal.razrairdrop >/dev/null 2>&1
+      if pm install "$MODPATH/xiaomi15-airdrop.apk" 2>&1 | grep -q Success; then
+        ui_print "- Companion app installed"
+        touch /data/adb/xiaomi15-airdrop/.apk_installed
+      else
+        ui_print "- Companion app install deferred to next boot"
+      fi
+      ;;
+    *)
+      ui_print "- Companion app install deferred to next boot"
+      ;;
+  esac
 fi
 
 ui_print "- Installed. The Wi-Fi driver is NOT swapped at boot by default."
