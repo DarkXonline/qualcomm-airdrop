@@ -14,8 +14,9 @@ class AirDropTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        // Fast paint from cached state.json first, then verify live status
-        AirDropController.readCachedState()?.let { applyState(it) }
+        // Fast paint from the last known state, then verify live status
+        AirDropController.attach(applicationContext)
+        AirDropController.readCachedState(Long.MAX_VALUE)?.let { applyState(it) }
         scope.launch {
             val state = AirDropController.getStatus()
             applyState(state)
