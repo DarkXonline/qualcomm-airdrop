@@ -4,7 +4,7 @@
 
 This fork extends [`Th0rgal/qualcomm-airdrop`](https://github.com/Th0rgal/qualcomm-airdrop) with a hardened **Xiaomi 15 (`dada`)** port featuring **HyperOS Super Island**, **bidirectional Apple Live Photo ↔ Xiaomi Motion Photo conversion (with audio)**, **Transfer History**, and **Mi Share-style transfer cancellation**.
 
-![iPhone AirDropping to Motorola Razr 60 Ultra](docs/assets/airdrop-demo.jpg)
+![iPhone discovering Xiaomi 15 over native AirDrop](docs/assets/xiaomi15-airdrop-demo.jpg)
 
 ---
 
