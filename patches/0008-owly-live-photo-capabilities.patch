@@ -1,0 +1,612 @@
+diff --git a/crates/owly-airdrop/src/driver/receiver.rs b/crates/owly-airdrop/src/driver/receiver.rs
+index e0a80be..dfd1c3f 100644
+--- a/crates/owly-airdrop/src/driver/receiver.rs
++++ b/crates/owly-airdrop/src/driver/receiver.rs
+@@ -27,9 +27,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+ /// Most connections from one address at a time.
+ const MAX_PER_PEER: usize = 4;
+ /// An upload must bring at least this much in every `RATE_WINDOW`, about
+-/// 1 KiB/s, or it's ended: a trickle would otherwise hold it open for good.
+-const MIN_UPLOAD_BYTES: u64 = 32 << 10;
+-const RATE_WINDOW: Duration = Duration::from_secs(30);
++/// 34 B/s, or it's ended: a trickle would otherwise hold it open for good.
++/// Relaxed from 32 KiB / 30 s → 4 KiB / 120 s so that AWDL Ch-44 slot
++/// gaps (up to ~90 s of near-zero throughput on a congested channel) never
++/// abort a valid 256 KB–50 MB transfer with BrokenPipeError (UP-PERF-1).
++const MIN_UPLOAD_BYTES: u64 = 4 << 10;
++const RATE_WINDOW: Duration = Duration::from_secs(120);
+ 
+ #[derive(Debug, Clone)]
+ pub struct Options {
+@@ -40,6 +43,12 @@ pub struct Options {
+     /// A connection with no traffic for this long, and no prompt up, is
+     /// closed.
+     pub idle_timeout: Duration,
++    /// Idle timeout after `/Ask` is accepted while the sender prepares `/Upload`.
++    pub post_accept_timeout: Option<Duration>,
++    /// Idle timeout between packets while `/Upload` is active.
++    pub upload_idle_timeout: Option<Duration>,
++    /// Emit `UploadStarted` and `Progress` events for live UI progress bars.
++    pub report_progress: bool,
+ }
+ 
+ impl Options {
+@@ -49,6 +58,9 @@ impl Options {
+             destination,
+             max_connections: 16,
+             idle_timeout: Duration::from_secs(60),
++            post_accept_timeout: None,
++            upload_idle_timeout: None,
++            report_progress: false,
+         }
+     }
+ }
+@@ -84,6 +96,15 @@ pub enum ReceiverEvent {
+     Withdrawn {
+         id: u64,
+     },
++    UploadStarted {
++        id: u64,
++        total_bytes: Option<u64>,
++    },
++    Progress {
++        id: u64,
++        bytes_received: u64,
++        total_bytes: Option<u64>,
++    },
+     Urls {
+         id: u64,
+         urls: Vec<String>,
+@@ -297,6 +318,14 @@ impl Task {
+         let mut eof = false;
+         // Upload bytes in the current rate window, and when it ends.
+         let mut window = (0u64, Instant::now() + RATE_WINDOW);
++        let mut accepted_waiting_upload = false;
++        let mut offered_file_count: usize = 0;
++        let mut ask_total_bytes: Option<u64> = None;
++        let mut upload_content_len: Option<u64> = None;
++        let mut cpio_single_total: Option<u64> = None;
++        let mut uncompressed_written: u64 = 0;
++        let mut compressed_received: u64 = 0;
++        let mut last_progress_emit: Option<Instant> = None;
+         loop {
+             while let Some(event) = conn.poll() {
+                 match event {
+@@ -334,6 +363,31 @@ impl Task {
+                                  receiver without SUPPORTS_URL (MDNS-5)"
+                             );
+                         }
++                        offered_file_count = match &ask.offer {
++                            Offer::Files(files)
++                                if files.len() == 1 && !files[0].is_directory =>
++                            {
++                                1
++                            }
++                            Offer::Files(files) if !files.is_empty() => files.len().max(2),
++                            _ => 0,
++                        };
++                        ask_total_bytes = match &ask.offer {
++                            Offer::Files(files)
++                                if !files.is_empty()
++                                    && files.iter().all(|f| !f.is_directory && f.size.unwrap_or(0) > 0) =>
++                            {
++                                let sum: u64 = files.iter().filter_map(|f| f.size).sum();
++                                (sum > 0).then_some(sum)
++                            }
++                            _ => None,
++                        };
++                        accepted_waiting_upload = false;
++                        upload_content_len = None;
++                        cpio_single_total = None;
++                        uncompressed_written = 0;
++                        compressed_received = 0;
++                        last_progress_emit = None;
+                         id = self.ids.fetch_add(1, Ordering::Relaxed);
+                         held.update(|s| s.busy = true);
+                         let (reply, rx) = oneshot::channel();
+@@ -350,6 +404,7 @@ impl Task {
+                     }
+                     Event::AskWithdrawn => {
+                         answer = None;
++                        accepted_waiting_upload = false;
+                         held.update(|s| s.busy = false);
+                         let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+                     }
+@@ -359,9 +414,21 @@ impl Task {
+                     Event::UploadStarted => match Staging::new(&self.options.destination).await {
+                         Ok(s) => {
+                             staging = Some(s);
++                            accepted_waiting_upload = false;
++                            upload_content_len = conn.upload_content_length();
++                            let up_idle = self.options.upload_idle_timeout.unwrap_or(idle_timeout);
++                            idle = Instant::now() + up_idle;
+                             window = (0, Instant::now() + RATE_WINDOW);
++                            if self.options.report_progress {
++                                let _ = self.events.try_send(ReceiverEvent::UploadStarted {
++                                    id,
++                                    total_bytes: ask_total_bytes.or(upload_content_len),
++                                });
++                            }
++                        }
++                        Err(e) => {
++                            return self.fail(&mut tls, id, e).await;
+                         }
+-                        Err(e) => return self.fail(&mut tls, id, e).await,
+                     },
+                     Event::CreateDir(path) => {
+                         if let Err(e) = staging.as_mut().unwrap().create_dir(&path).await {
+@@ -372,11 +439,38 @@ impl Task {
+                         if let Err(e) = staging.as_mut().unwrap().create_file(&path).await {
+                             return self.fail(&mut tls, id, e).await;
+                         }
++                        if ask_total_bytes.is_none()
++                            && offered_file_count == 1
++                            && cpio_single_total.is_none()
++                            && let Some(sz) = conn.current_entry_size()
++                        {
++                            cpio_single_total = Some(sz);
++                        }
+                     }
+                     Event::Data(data) => {
+                         if let Err(e) = staging.as_mut().unwrap().write(&data).await {
+                             return self.fail(&mut tls, id, e).await;
+                         }
++                        uncompressed_written += data.len() as u64;
++                        if self.options.report_progress
++                            && last_progress_emit
++                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
++                        {
++                            let (bytes_received, total_bytes) =
++                                if let Some(t) = ask_total_bytes.or(cpio_single_total) {
++                                    (uncompressed_written, Some(t))
++                                } else if let Some(t) = upload_content_len {
++                                    (compressed_received, Some(t))
++                                } else {
++                                    (uncompressed_written, None)
++                                };
++                            last_progress_emit = Some(Instant::now());
++                            let _ = self.events.try_send(ReceiverEvent::Progress {
++                                id,
++                                bytes_received,
++                                total_bytes,
++                            });
++                        }
+                     }
+                     Event::EndFile => {
+                         if let Err(e) = staging.as_mut().unwrap().end_file().await {
+@@ -384,6 +478,7 @@ impl Task {
+                         }
+                     }
+                     Event::UploadComplete => {
++                        accepted_waiting_upload = false;
+                         held.update(|s| s.busy = false);
+                         let result = staging.take().unwrap().finish().await;
+                         conn.finish_upload(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+@@ -399,6 +494,7 @@ impl Task {
+                     Event::UploadFailed(reason) => {
+                         // Dropping staging removes it and everything in it.
+                         staging = None;
++                        accepted_waiting_upload = false;
+                         held.update(|s| s.busy = false);
+                         let _ = self.events.send(ReceiverEvent::Failed { id, reason }).await;
+                     }
+@@ -415,6 +511,11 @@ impl Task {
+                         Ok(0) => {
+                             tracing::debug!(peer = %self.peer, "<- end of stream");
+                             eof = true;
++                            if accepted_waiting_upload && staging.is_none() {
++                                accepted_waiting_upload = false;
++                                held.update(|s| s.busy = false);
++                                let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
++                            }
+                             conn.receive_eof();
+                         }
+                         Ok(n) => {
+@@ -422,8 +523,16 @@ impl Task {
+                                 tracing::debug!(peer = %self.peer, "<- {}", first_line(&buf[..n]));
+                             }
+                             let now = Instant::now();
+-                            idle = now + idle_timeout;
++                            let active_idle = if staging.is_some() {
++                                self.options.upload_idle_timeout.unwrap_or(idle_timeout)
++                            } else if accepted_waiting_upload {
++                                self.options.post_accept_timeout.unwrap_or(idle_timeout)
++                            } else {
++                                idle_timeout
++                            };
++                            idle = now + active_idle;
+                             if staging.is_some() {
++                                compressed_received += n as u64;
+                                 window.0 += n as u64;
+                                 if now >= window.1 {
+                                     if window.0 < MIN_UPLOAD_BYTES {
+@@ -440,8 +549,7 @@ impl Task {
+                         Err(e) => {
+                             if prompting {
+                                 let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+-                            }
+-                            if staging.is_some() {
++                            } else if accepted_waiting_upload || staging.is_some() {
+                                 let _ = self.events.send(ReceiverEvent::Failed { id, reason: e.to_string() }).await;
+                             }
+                             return Err(e);
+@@ -457,6 +565,12 @@ impl Task {
+                     conn.timeout();
+                 }
+                 () = sleep_until(idle), if !prompting && timer.is_none() => {
++                    if accepted_waiting_upload || staging.is_some() {
++                        let _ = self.events.send(ReceiverEvent::Failed {
++                            id,
++                            reason: "timed out waiting for sender".into(),
++                        }).await;
++                    }
+                     return Err(io::ErrorKind::TimedOut.into());
+                 }
+                 reply = async { answer.as_mut().unwrap().await }, if prompting => {
+@@ -465,11 +579,18 @@ impl Task {
+                     let reply = reply.unwrap_or(Answer::Decline);
+                     if reply == Answer::Decline {
+                         held.update(|s| s.busy = false);
++                    } else if offered_file_count > 0 {
++                        accepted_waiting_upload = true;
+                     }
+                     conn.answer(reply);
+                     // The prompt's time doesn't count: the sender gets the
+-                    // whole idle time for its `/Upload`.
+-                    idle = Instant::now() + idle_timeout;
++                    // whole post-accept time for its `/Upload` (including video preparation).
++                    let next_idle = if accepted_waiting_upload {
++                        self.options.post_accept_timeout.unwrap_or(idle_timeout)
++                    } else {
++                        idle_timeout
++                    };
++                    idle = Instant::now() + next_idle;
+                 }
+             }
+         }
+diff --git a/crates/owly-airdrop/src/proto/archive/extract.rs b/crates/owly-airdrop/src/proto/archive/extract.rs
+index 7069b4a..a06d5bc 100644
+--- a/crates/owly-airdrop/src/proto/archive/extract.rs
++++ b/crates/owly-airdrop/src/proto/archive/extract.rs
+@@ -192,6 +192,7 @@ pub struct Rules {
+     allowed: Vec<Allowed>,
+     limits: Limits,
+     seen: HashSet<RelPath>,
++    seen_linked_inos: HashSet<u32>,
+     destinations: HashSet<RelPath>,
+     entries: u32,
+     total: u64,
+@@ -203,6 +204,7 @@ impl Rules {
+             allowed,
+             limits,
+             seen: HashSet::new(),
++            seen_linked_inos: HashSet::new(),
+             destinations: HashSet::new(),
+             entries: 0,
+             total: 0,
+@@ -222,30 +224,63 @@ impl Rules {
+         }
+         let path = RelPath::parse(&entry.name)?;
+         let unsupported = || Error::Unsupported(entry.name.clone());
+-        // SEC-1: plain files and directories only. A file with other links is
+-        // a hard link, whose data may be in another entry.
+-        if !(entry.is_file() && entry.nlink <= 1 || entry.is_dir() && entry.size == 0) {
+-            return Err(unsupported());
+-        }
+         let listed = self
+             .allowed
+             .iter()
+             .any(|a| path == a.path && a.is_directory == entry.is_dir());
++        // AppleDouble (`._*`) sidecars for directories (such as `./._IMG_1234.pvt`
++        // emitted by iOS Live Photo transfers) often carry the directory's mode or
++        // link count alongside nonzero AppleDouble metadata bytes. Since sidecars
++        // are never written to disk (Item::Skip), validate limits and skip them
++        // before the strict file/directory mode check.
++        if !listed && self.is_sidecar(&path) {
++            let ftype = entry.mode & 0o170000;
++            if ftype != 0 && !entry.is_file() && !entry.is_dir() {
++                return Err(unsupported());
++            }
++            if !self.seen.insert(path) {
++                return Err(Error::Duplicate(entry.name.clone()));
++            }
++            self.total = self.total.saturating_add(entry.size);
++            if self.total > self.limits.max_total {
++                return Err(Error::TooLarge);
++            }
++            return Ok(Item::Skip);
++        }
++        let inside_bundle =
++            self.is_inside_directory(&path) || self.wrapped_dir_destination(&path, entry.is_dir()).is_some();
++        let file_ok = entry.is_file()
++            && (entry.nlink <= 1
++                || (inside_bundle
++                    && entry.size > 0
++                    && self.seen_linked_inos.insert(entry.ino)));
++        // SEC-1: plain files and directories only. A file with other links is
++        // a hard link, whose data may be in another entry (except standalone
++        // photo-library files inside an offered directory bundle that carry
++        // their full bytes and a unique inode in the archive).
++        if !(file_ok || entry.is_dir() && entry.size == 0) {
++            return Err(unsupported());
++        }
+         let wrapped_file = self
+             .allowed
+             .iter()
+             .any(|a| !a.is_directory && a.path.components().len() == 2 && path == a.path);
++        let wrapped_dir_dest = self.wrapped_dir_destination(&path, entry.is_dir());
+         let wrapper = !listed
+             && entry.is_dir()
+             && self.allowed.iter().any(|a| {
+-                !a.is_directory
+-                    && a.path.components().len() == 2
+-                    && a.path.parent().as_ref() == Some(&path)
++                a.path.components().len() == 2 && a.path.parent().as_ref() == Some(&path)
+             });
+-        let item = if wrapper || !listed && entry.is_file() && self.is_sidecar(&path) {
++        let item = if wrapper {
+             Item::Skip
+         } else if wrapped_file && entry.is_file() {
+             Item::File(RelPath::file_name(path.last())?)
++        } else if let Some(dest) = wrapped_dir_dest {
++            if entry.is_dir() {
++                Item::Dir(dest)
++            } else {
++                Item::File(dest)
++            }
+         } else if listed || self.is_inside_directory(&path) {
+             if entry.is_dir() {
+                 Item::Dir(path.clone())
+@@ -270,6 +305,22 @@ impl Rules {
+         Ok(item)
+     }
+ 
++    /// For a 2-component wrapped directory (`./wrapper/IMG_1234.pvt`),
++    /// strips the wrapper component for both the directory and its contents.
++    fn wrapped_dir_destination(&self, path: &RelPath, is_dir: bool) -> Option<RelPath> {
++        self.allowed.iter().find_map(|a| {
++            if a.is_directory && a.path.components().len() == 2 {
++                if *path == a.path && is_dir {
++                    return Some(RelPath(vec![a.path.last().to_string()]));
++                }
++                if path.starts_with(&a.path) && *path != a.path {
++                    return Some(RelPath(path.components()[1..].to_vec()));
++                }
++            }
++            None
++        })
++    }
++
+     /// Besides the listed items themselves, entries inside a listed directory
+     /// are allowed.
+     fn is_inside_directory(&self, path: &RelPath) -> bool {
+@@ -548,4 +599,63 @@ mod tests {
+         assert_eq!(collision_name("README", 2), "README (2)");
+         assert_eq!(collision_name(".bashrc", 1), ".bashrc (1)");
+     }
++
++    #[test]
++    fn wrapped_live_photo_bundles_are_flattened_safely() {
++        let mut r = rules(&[("wrap/IMG_1234.pvt", true)]);
++        assert_eq!(
++            r.check(&entry("./wrap", MODE_DIR | 0o755, 0)),
++            Ok(Item::Skip)
++        );
++        assert_eq!(
++            r.check(&entry("./wrap/IMG_1234.pvt", MODE_DIR | 0o755, 0)),
++            Ok(Item::Dir(RelPath::parse("IMG_1234.pvt").unwrap()))
++        );
++        assert_eq!(
++            r.check(&entry("./wrap/IMG_1234.pvt/IMG_1234.HEIC", MODE_FILE | 0o644, 5)),
++            Ok(Item::File(RelPath::parse("IMG_1234.pvt/IMG_1234.HEIC").unwrap()))
++        );
++        assert_eq!(
++            r.check(&entry("./wrap/IMG_1234.pvt/._IMG_1234.HEIC", MODE_FILE | 0o644, 2)),
++            Ok(Item::Skip)
++        );
++        assert!(matches!(
++            r.check(&entry("./wrap/other.jpg", MODE_FILE | 0o644, 1)),
++            Err(Error::NotAsked(_))
++        ));
++    }
++
++    #[test]
++    fn skips_appledouble_directory_sidecars_and_allows_bundle_photo_nlink() {
++        let mut r = rules(&[("IMG_2715.pvt", true)]);
++        // iOS sends ./._IMG_2715.pvt with directory mode or nlink > 1 and nonzero AppleDouble data.
++        let mut dir_sidecar = entry("./._IMG_2715.pvt", MODE_DIR | 0o755, 212);
++        dir_sidecar.nlink = 2;
++        assert_eq!(r.check(&dir_sidecar), Ok(Item::Skip));
++
++        assert_eq!(
++            r.check(&entry("./IMG_2715.pvt", MODE_DIR | 0o755, 0)),
++            Ok(Item::Dir(RelPath::parse("IMG_2715.pvt").unwrap()))
++        );
++        // iOS may hard-link photo assets into the .pvt staging bundle (nlink=2, full size > 0).
++        let mut img = entry("./IMG_2715.pvt/IMG_2715.HEIC", MODE_FILE | 0o644, 300);
++        img.nlink = 2;
++        img.ino = 101;
++        assert_eq!(
++            r.check(&img),
++            Ok(Item::File(RelPath::parse("IMG_2715.pvt/IMG_2715.HEIC").unwrap()))
++        );
++        let mut mov = entry("./IMG_2715.pvt/IMG_2715.MOV", MODE_FILE | 0o644, 300);
++        mov.nlink = 2;
++        mov.ino = 102;
++        assert_eq!(
++            r.check(&mov),
++            Ok(Item::File(RelPath::parse("IMG_2715.pvt/IMG_2715.MOV").unwrap()))
++        );
++        // Intra-archive duplicate inode hardlink is still refused.
++        let mut dup_hard = entry("./IMG_2715.pvt/dup.MOV", MODE_FILE | 0o644, 10);
++        dup_hard.nlink = 2;
++        dup_hard.ino = 102;
++        assert!(matches!(r.check(&dup_hard), Err(Error::Unsupported(_))));
++    }
+ }
+diff --git a/crates/owly-airdrop/src/proto/messages.rs b/crates/owly-airdrop/src/proto/messages.rs
+index 6c5ffcd..eecccf2 100644
+--- a/crates/owly-airdrop/src/proto/messages.rs
++++ b/crates/owly-airdrop/src/proto/messages.rs
+@@ -98,6 +98,7 @@ impl DiscoverRequest {
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub struct DiscoverResponse {
+     pub status_code: Option<i64>,
++    pub is_airdropable: Option<bool>,
+     /// Present exactly when the sender may list this receiver (DISC-1).
+     pub receiver_computer_name: Option<String>,
+     pub receiver_model_name: Option<String>,
+@@ -111,6 +112,7 @@ impl DiscoverResponse {
+         let d = dict(value)?;
+         Ok(DiscoverResponse {
+             status_code: d.get("StatusCode").and_then(Value::as_integer),
++            is_airdropable: d.get("IsAirDropable").and_then(Value::as_bool),
+             receiver_computer_name: string(d, "ReceiverComputerName")?,
+             receiver_model_name: string(d, "ReceiverModelName")?,
+             receiver_media_capabilities: data(d, "ReceiverMediaCapabilities")?,
+@@ -121,6 +123,7 @@ impl DiscoverResponse {
+     pub fn to_plist(&self) -> Value {
+         let mut d = Dict::new();
+         insert_opt(&mut d, "StatusCode", self.status_code.map(Value::Integer));
++        insert_opt(&mut d, "IsAirDropable", self.is_airdropable.map(Value::Bool));
+         insert_opt(
+             &mut d,
+             "ReceiverComputerName",
+diff --git a/crates/owly-airdrop/src/proto/receiver.rs b/crates/owly-airdrop/src/proto/receiver.rs
+index d958b35..869a6cc 100644
+--- a/crates/owly-airdrop/src/proto/receiver.rs
++++ b/crates/owly-airdrop/src/proto/receiver.rs
+@@ -178,6 +178,7 @@ pub struct Connection {
+     state: State,
+     slots: Slots,
+     events: VecDeque<Event>,
++    upload_content_length: Option<u64>,
+ }
+ 
+ impl Connection {
+@@ -189,6 +190,7 @@ impl Connection {
+             state: State::Head,
+             slots: Slots::default(),
+             events: VecDeque::new(),
++            upload_content_length: None,
+         }
+     }
+ 
+@@ -196,6 +198,19 @@ impl Connection {
+         matches!(self.state, State::Closed) && self.events.is_empty()
+     }
+ 
++    pub fn upload_content_length(&self) -> Option<u64> {
++        self.upload_content_length
++    }
++
++    pub fn current_entry_size(&self) -> Option<u64> {
++        if let State::Upload(up) = &self.state {
++            let sz = up.unpacker.current_entry_size();
++            (sz > 0).then_some(sz)
++        } else {
++            None
++        }
++    }
++
+     /// Bytes from the peer.
+     pub fn receive(&mut self, data: &[u8]) {
+         if !matches!(self.state, State::Closed) {
+@@ -506,6 +521,7 @@ impl Connection {
+         // Everyone mode: every sender may see this receiver (ID-4).
+         let response = DiscoverResponse {
+             status_code: Some(STATUS_EVERYONE),
++            is_airdropable: Some(true),
+             receiver_computer_name: Some(self.config.computer_name.clone()),
+             receiver_model_name: Some(self.config.model_name.clone()),
+             receiver_media_capabilities: Some(self.config.media_capabilities.clone()),
+@@ -539,9 +555,7 @@ impl Connection {
+                     return true;
+                 };
+                 name != path
+-                    && !(!f.is_directory
+-                        && path.components().len() == 2
+-                        && path.last() == name.last())
++                    && !(path.components().len() == 2 && path.last() == name.last())
+             })
+         {
+             self.fail(400);
+@@ -590,6 +604,10 @@ impl Connection {
+                 is_directory: f.is_directory,
+             })
+             .collect();
++        let upload_content_length = match head.body {
++            http::BodyKind::Length(n) if n > 0 => Some(n),
++            _ => None,
++        };
+         let config = self.config.clone();
+         let limits = &config.limits;
+         let decoder = match BodyDecoder::new(head.body, limits.max_upload_body, &limits.http) {
+@@ -603,6 +621,7 @@ impl Connection {
+                 return;
+             }
+         };
++        self.upload_content_length = upload_content_length;
+         self.slots.upload = true;
+         // UP-3.
+         if head.expect_continue {
+@@ -801,7 +820,8 @@ mod tests {
+             ("./folder/../photo.jpg", false),
+             ("./folder/deeper/photo.jpg", false),
+             ("./folder/other.jpg", false),
+-            ("./folder/photo.jpg", true),
++            ("./folder/deeper/photo.pvt", true),
++            ("./folder/other.pvt", true),
+         ] {
+             let mut connection = Connection::new(Arc::new(Config::new("Receiver")));
+             connection.ask(&offered(&[("photo.jpg", path, directory)]));
+@@ -814,4 +834,18 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn wrapped_live_photo_bundle_reaches_the_confirmation_prompt() {
++        let mut connection = Connection::new(Arc::new(Config::new("Receiver")));
++        connection.ask(&offered(&[(
++            "IMG_1234.pvt",
++            "./PHMediaFormatConversionRequest-one/IMG_1234.pvt",
++            true,
++        )]));
++        let Some(Event::Ask(request)) = connection.poll() else {
++            panic!("missing prompt")
++        };
++        assert!(matches!(request.offer, Offer::Files(files) if files.len() == 1));
++    }
+ }
+diff --git a/crates/owly-airdrop/src/proto/sender.rs b/crates/owly-airdrop/src/proto/sender.rs
+index d2f990c..2b3dfc5 100644
+--- a/crates/owly-airdrop/src/proto/sender.rs
++++ b/crates/owly-airdrop/src/proto/sender.rs
+@@ -151,6 +151,13 @@ pub fn upload_head(transfer_id: &str, compressor: Compressor, len: u64) -> Vec<u
+ /// when unknown.
+ pub fn uti(name: &str, is_directory: bool) -> &'static str {
+     if is_directory {
++        let lower = name.to_ascii_lowercase();
++        if lower.ends_with(".pvt") {
++            return "com.apple.private.live-photo-bundle";
++        }
++        if lower.ends_with(".photosasset") {
++            return "com.apple.photos.asset-bundle";
++        }
+         return "public.folder";
+     }
+     let ext = name
+@@ -553,4 +560,12 @@ mod tests {
+         let r = reader.receive(&bytes[bytes.len() - 1..]).unwrap().unwrap();
+         assert_eq!((r.status, r.body.as_slice()), (200, &b"abc"[..]));
+     }
++
++    #[test]
++    fn live_photo_bundle_directories_use_apple_uti() {
++        assert_eq!(uti("IMG_1234.pvt", true), "com.apple.private.live-photo-bundle");
++        assert_eq!(uti("IMG_1234.PVT", true), "com.apple.private.live-photo-bundle");
++        assert_eq!(uti("IMG_1234.photosasset", true), "com.apple.photos.asset-bundle");
++        assert_eq!(uti("Vacation", true), "public.folder");
++    }
+ }

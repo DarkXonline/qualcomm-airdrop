@@ -164,17 +164,28 @@ received_paths() {
 index_and_own() {
   _list="$1"
   [ -f "$_list" ] || return 0
+  _files_list="${_list}.files"
+  : > "$_files_list"
+  while IFS= read -r _p; do
+    [ -n "$_p" ] || continue
+    if [ -d "$_p" ]; then
+      find "$_p" -type f ! -name '._*' 2>/dev/null >> "$_files_list"
+    elif [ -e "$_p" ]; then
+      printf '%s\n' "$_p" >> "$_files_list"
+    fi
+  done < "$_list"
+  rm -f "$_list"
   while IFS= read -r _f; do
-    [ -n "$_f" ] || continue
+    [ -e "$_f" ] || continue
     _uri="$(printf '%s' "$_f" | sed 's/%/%25/g; s/ /%20/g; s/#/%23/g; s/?/%3F/g')"
     am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$_uri" </dev/null >/dev/null 2>&1 || true
-  done < "$_list"
+  done < "$_files_list"
   _try=0
   while [ "$_try" -lt 8 ]; do
     sleep 1
     _left=0
     while IFS= read -r _f; do
-      [ -n "$_f" ] || continue
+      [ -e "$_f" ] || continue
       _data="$(printf '%s' "$_f" | sed 's#^/sdcard/#/storage/emulated/0/#; s#^/data/media/0/#/storage/emulated/0/#')"
       _q="$(printf '%s' "$_data" | sed "s/'/''/g")"
       content update --uri content://media/external/file \
@@ -183,11 +194,11 @@ index_and_own() {
            --where "_data='$_q'" </dev/null 2>/dev/null | grep -q "owner_package_name=$APP"; then
         _left=$((_left + 1))
       fi
-    done < "$_list"
+    done < "$_files_list"
     [ "$_left" -eq 0 ] && break
     _try=$((_try + 1))
   done
-  rm -f "$_list"
+  rm -f "$_files_list"
 }
 
 # ── Receive status (rx_status.tsv) ────────────────────────────────────────────
@@ -215,6 +226,7 @@ rx_begin() {
     rx_active=1
     rx_id="$1"
     rx_last_pct=-2
+    rx_last_done=-1
     rx_last_bcast=0
     touch "$RUN_DIR/.rx_mark"
   fi
@@ -232,10 +244,6 @@ check_rx_status() {
 
   _tok="$(printf '%s' "$_line" | cut -f1)"
   _stage="$(printf '%s' "$_line" | cut -f2)"
-  case "$_stage" in
-    preparing|asking|sending) tx_active=1 ;;
-    *) tx_active=0 ;;
-  esac
   _done="$(num "$(printf '%s' "$_line" | cut -f3)")"
   _total="$(num "$(printf '%s' "$_line" | cut -f4)")"
   _peer="$(printf '%s' "$_line" | cut -f5)"
@@ -269,8 +277,9 @@ check_rx_status() {
       rx_begin "$_tok" "$_peer" "$_file"
       [ "$_total" -gt 0 ] && rx_total="$_total"
       _pct="$(pct_of "$_done" "$rx_total")"
-      if [ "$_pct" != "$rx_last_pct" ] || [ $((NOW_SECS - rx_last_bcast)) -ge 1 ]; then
+      if [ "$_pct" != "$rx_last_pct" ] || [ "$rx_total" -eq 0 -a "$_done" != "$rx_last_done" ] || [ $((NOW_SECS - rx_last_bcast)) -ge 1 ]; then
         rx_last_pct="$_pct"
+        rx_last_done="$_done"
         rx_last_bcast="$NOW_SECS"
         if [ "$rx_total" -gt 0 ]; then
           _lbl="$(human_bytes "$_done") / $(human_bytes "$rx_total")"
@@ -292,8 +301,15 @@ check_rx_status() {
       _bytes=0
       while IFS= read -r _f; do
         [ -n "$_f" ] || continue
-        _s="$(num "$(stat -c %s "$_f" 2>/dev/null)")"
-        _bytes=$((_bytes + _s))
+        if [ -d "$_f" ]; then
+          for _cf in $(find "$_f" -type f 2>/dev/null); do
+            _s="$(num "$(stat -c %s "$_cf" 2>/dev/null)")"
+            _bytes=$((_bytes + _s))
+          done
+        else
+          _s="$(num "$(stat -c %s "$_f" 2>/dev/null)")"
+          _bytes=$((_bytes + _s))
+        fi
       done < "$_list"
       log "receive done from '$rx_sender': $(printf '%s' "$_paths" | tr '\n' ' ')"
       ( index_and_own "$_list" ) </dev/null >/dev/null 2>&1 &

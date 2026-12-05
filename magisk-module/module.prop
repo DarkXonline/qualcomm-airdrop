@@ -1,6 +1,6 @@
 id=xiaomi15-airdrop
 name=Xiaomi 15 (dada) - Native AirDrop (AWDL / owly) [hardened]
-version=1.6.1-OS3.0.307.0-k6.6.118
-versionCode=161
+version=1.7.5-OS3.0.307.0-k6.6.118
+versionCode=175
 author=Th0rgal (Xiaomi 15 port, hardened)
 description=RAM-only concurrent AWDL driver + owly AirDrop daemon for Xiaomi 15 (xiaomi.eu OS3.0.307.0.WOCCNXM, kernel 6.6.118). Root-only control, preflight checks, auto-rollback to stock Wi-Fi, boot-loop guard. Driver is not swapped at boot unless enabled. Zero /vendor or /boot edits.
