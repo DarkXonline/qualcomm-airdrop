@@ -66,6 +66,7 @@ class ShareActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AirDropController.attach(applicationContext)
 
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode =
@@ -74,7 +75,7 @@ class ShareActivity : ComponentActivity() {
 
         val payload = extractPayload(intent)
         AirDropBleWake.setShareActive(this, true)
-        AirDropController.readCachedState()?.let { state ->
+        AirDropController.readCachedState(Long.MAX_VALUE)?.let { state ->
             AirDropBleWake.setDiscoverableActive(this, state.discoverable)
         }
 
@@ -99,12 +100,18 @@ class ShareActivity : ComponentActivity() {
                 ShareSheetScreen(
                     payload = payload,
                     stageFiles = { uris -> stageContentUris(uris) },
-                    onHandOffToService = { peer, filePaths, url ->
+                    onHandOffToService = { peer, filePaths, url, convertMotionPhotos ->
                         transferHandedOff = true
                         val dir = stagingDir   // service takes ownership
                         stagingDir = null
                         if (filePaths != null) {
-                            AirDropTransferService.startSend(this, peer, filePaths, dir)
+                            AirDropTransferService.startSend(
+                                this,
+                                peer,
+                                filePaths,
+                                dir,
+                                convertMotionPhotos = convertMotionPhotos,
+                            )
                         } else if (url != null) {
                             AirDropTransferService.startSendUrl(this, peer, url, dir)
                         }
@@ -117,7 +124,7 @@ class ShareActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        AirDropController.readCachedState()?.let { state ->
+        AirDropController.readCachedState(Long.MAX_VALUE)?.let { state ->
             AirDropBleWake.setDiscoverableActive(this, state.discoverable)
         }
         AirDropBleWake.setShareActive(this, false)
@@ -239,7 +246,7 @@ class ShareActivity : ComponentActivity() {
 private fun ShareSheetScreen(
     payload: SharePayload,
     stageFiles: suspend (List<Uri>) -> List<String>,
-    onHandOffToService: (peer: AirDropPeer, filePaths: List<String>?, url: String?) -> Unit,
+    onHandOffToService: (peer: AirDropPeer, filePaths: List<String>?, url: String?, convertMotionPhotos: Boolean?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalOrbPalette.current
@@ -249,6 +256,10 @@ private fun ShareSheetScreen(
     var peers by remember { mutableStateOf<List<AirDropPeer>>(emptyList()) }
     var scanning by remember { mutableStateOf(true) }
     var statusMessage by remember { mutableStateOf("Starting AWDL radio & scanning\u2026") }
+
+    // Per-share Live Photo toggle (shown only when a Motion Photo is detected in the shared files)
+    var motionPhotoCount by remember { mutableStateOf(0) }
+    var sendAsLivePhoto by remember { mutableStateOf(LivePhotoEncoder.isEnabled(context)) }
 
     // Per-peer send state
     var peerStates by remember { mutableStateOf<Map<String, PeerState>>(emptyMap()) }
@@ -283,6 +294,14 @@ private fun ShareSheetScreen(
             scanning = false
             statusMessage = "Nothing shareable in intent"
         } else {
+            if (payload is SharePayload.Files) {
+                launch(Dispatchers.IO) {
+                    val count = LivePhotoEncoder.countMotionPhotos(context, payload.uris)
+                    withContext(Dispatchers.Main) {
+                        motionPhotoCount = count
+                    }
+                }
+            }
             scanPeers()
         }
     }
@@ -365,7 +384,69 @@ private fun ShareSheetScreen(
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
+
+                if (motionPhotoCount > 0) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { sendAsLivePhoto = !sendAsLivePhoto },
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.bg.copy(alpha = 0.65f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (sendAsLivePhoto) palette.blue.copy(alpha = 0.55f) else palette.border,
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MotionPhotosOn,
+                                contentDescription = null,
+                                tint = if (sendAsLivePhoto) palette.blue else palette.fgMuted,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (motionPhotoCount == 1) {
+                                        "Send as Live Photo"
+                                    } else {
+                                        "Send $motionPhotoCount Motion Photos as Live Photos"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.fgStrong,
+                                )
+                                Text(
+                                    text = if (sendAsLivePhoto) {
+                                        "Packages Motion Photo as Apple Live Photo (.pvt)"
+                                    } else {
+                                        "Sends as regular still photo"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.fgMuted,
+                                )
+                            }
+                            Checkbox(
+                                checked = sendAsLivePhoto,
+                                onCheckedChange = { sendAsLivePhoto = it },
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = palette.blue,
+                                    uncheckedColor = palette.fgMuted,
+                                    checkmarkColor = Color.White,
+                                ),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
 
                 // Status line
                 Row(
@@ -450,7 +531,8 @@ private fun ShareSheetScreen(
                                                 url = null
                                             }
                                         }
-                                        onHandOffToService(peer, filePaths, url)
+                                        val liveOverride = if (motionPhotoCount > 0) sendAsLivePhoto else null
+                                        onHandOffToService(peer, filePaths, url, liveOverride)
                                         peerStates = peerStates + (peer.id to PeerState.SENDING)
                                         statusMessage = "Sending to ${peer.displayTitle}\u2026 (see notification)"
                                         transferStarted = true
