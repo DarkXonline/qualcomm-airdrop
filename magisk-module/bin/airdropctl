@@ -50,6 +50,8 @@ Usage:
       --seconds <N>                  Discovery timeout in seconds (default 30)
       --url <URL>                    Send a link instead of files
   airdropctl accept | decline        Answer a pending incoming Ask request
+  airdropctl cancel-send             Abort an in-flight outgoing transfer
+  airdropctl cancel-receive          Abort an active or pending incoming transfer
   airdropctl logs                    Show recent module/daemon logs
   airdropctl owly <args...>          Run bundled owly binary with daemon HOME/state
   airdropctl help | --help           Show this help
@@ -948,34 +950,45 @@ cmd_send() {
     sleep 1
   fi
 
+  rm -f "$RUN_DIR/send.cancelled"
   out_file="$RUN_DIR/send.out.$$"
   rc=0
   if [ -n "$target_url" ]; then
     if [ -n "$target_mac" ]; then
       HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --mac "$target_mac" --url "$target_url" > "$out_file" 2>&1 || rc=$?
+        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --mac "$target_mac" --url "$target_url" > "$out_file" 2>&1 &
     elif [ -n "$target_name" ]; then
       HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --to "$target_name" --url "$target_url" > "$out_file" 2>&1 || rc=$?
+        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --to "$target_name" --url "$target_url" > "$out_file" 2>&1 &
     else
       HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --url "$target_url" > "$out_file" 2>&1 || rc=$?
+        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --url "$target_url" > "$out_file" 2>&1 &
     fi
   else
     if [ -n "$target_mac" ]; then
       HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --mac "$target_mac" "$@" > "$out_file" 2>&1 || rc=$?
+        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --mac "$target_mac" "$@" > "$out_file" 2>&1 &
     elif [ -n "$target_name" ]; then
       HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --to "$target_name" "$@" > "$out_file" 2>&1 || rc=$?
+        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" --to "$target_name" "$@" > "$out_file" 2>&1 &
     else
       HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" \
-        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" "$@" > "$out_file" 2>&1 || rc=$?
+        "$OWLY_BIN" send --iface awdl0 --name "$DEVICE_NAME" --no-ble --seconds "$secs" "$@" > "$out_file" 2>&1 &
     fi
   fi
+  spid=$!
+  echo "$spid" > "$RUN_DIR/send.pid"
+  wait "$spid" || rc=$?
+  rm -f "$RUN_DIR/send.pid"
 
   output="$(cat "$out_file" 2>/dev/null)"
   rm -f "$out_file"
+
+  was_cancelled=0
+  if [ -f "$RUN_DIR/send.cancelled" ]; then
+    was_cancelled=1
+    rm -f "$RUN_DIR/send.cancelled"
+  fi
 
   if [ "$ephemeral" = "1" ] && [ ! -f "$EPHEMERAL_FLAG" ] && [ "$RECEIVE_MODE" = "off" ]; then
     stop_pidfile "$RUN_DIR/standalone.pid"
@@ -984,12 +997,70 @@ cmd_send() {
     write_state
   fi
 
-  if [ "$rc" -eq 0 ]; then
+  if [ "$was_cancelled" = "1" ]; then
+    printf '{"ok":false,"cancelled":true,"exit_code":130,"output":"Cancelled"}\n'
+    return 130
+  elif [ "$rc" -eq 0 ]; then
     printf '{"ok":true,"exit_code":0,"output":"%s"}\n' "$(json_escape "$output")"
   else
     printf '{"ok":false,"exit_code":%d,"output":"%s"}\n' "$rc" "$(json_escape "$output")"
   fi
   return "$rc"
+}
+
+cmd_cancel_send() {
+  touch "$RUN_DIR/send.cancelled"
+  killed=0
+  if read_pid "$RUN_DIR/send.pid" >/dev/null; then
+    stop_pidfile "$RUN_DIR/send.pid"
+    killed=1
+  fi
+  if command -v pkill >/dev/null 2>&1; then
+    if pkill -f "$OWLY_BIN send" 2>/dev/null; then
+      killed=1
+    fi
+  fi
+  rm -f "$RUN_DIR/send.pid"
+  printf 'cancel-%s\tcancelled\t0\t0\t\t\tCancelled by user\n' "$(date +%s)" > "$RUN_DIR/tx_status.tsv"
+  printf '{"ok":true,"cancelled":true,"killed":%d}\n' "$killed"
+}
+
+cmd_cancel_receive() {
+  # If still at the Ask prompt, answer 'n' cleanly without restarting the receiver.
+  if [ -f "$PENDING_FILE" ] && [ -p "$RUN_DIR/receive.in" ] && read_pid "$RUN_DIR/receive.pid" >/dev/null; then
+    cmd_answer "n"
+    return $?
+  fi
+
+  cur_mode="$RECEIVE_MODE"
+  was_running=0
+  if read_pid "$RUN_DIR/receive.pid" >/dev/null; then
+    was_running=1
+  fi
+
+  prev_tok=""
+  prev_peer=""
+  prev_file=""
+  if [ -f "$RUN_DIR/rx_status.tsv" ]; then
+    IFS= read -r _rline < "$RUN_DIR/rx_status.tsv" 2>/dev/null || true
+    prev_tok="$(printf '%s' "$_rline" | cut -f1)"
+    prev_peer="$(printf '%s' "$_rline" | cut -f5)"
+    prev_file="$(printf '%s' "$_rline" | cut -f6)"
+  fi
+  [ -n "$prev_tok" ] || prev_tok="cancel-$(date +%s)"
+
+  stop_receiver
+  rm -rf "$DOWNLOAD_DIR"/.owly-staging-* 2>/dev/null || true
+  printf '%s\tcancelled\t0\t0\t%s\t%s\tCancelled by user\n' "$prev_tok" "$prev_peer" "$prev_file" > "$RUN_DIR/rx_status.tsv"
+
+  # Keep discoverable: restart owly receive in the same ask/auto mode after airdropd observes cancellation.
+  if [ "$was_running" = "1" ] && { [ "$cur_mode" = "ask" ] || [ "$cur_mode" = "auto" ]; } && read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
+    sleep 0.4 2>/dev/null || sleep 1
+    start_receiver "$cur_mode"
+  fi
+  write_state
+  notify_app_state
+  printf '{"ok":true,"cancelled":true,"restarted":%s}\n' "$([ "$was_running" = "1" ] && echo true || echo false)"
 }
 
 cmd_answer() {
@@ -1188,6 +1259,12 @@ case "$cmd" in
   decline)
     cmd_answer "n"
     ;;
+  cancel-send)
+    cmd_cancel_send
+    ;;
+  cancel-receive)
+    cmd_cancel_receive
+    ;;
   logs)
     for f in service.log load.log airdropd.log standalone.log receive.log; do
       if [ -f "$RUN_DIR/$f" ]; then
@@ -1200,7 +1277,7 @@ case "$cmd" in
     HOME="$CFG_DIR/home" XDG_STATE_HOME="$CFG_DIR/state" "$OWLY_BIN" "$@"
     ;;
   *)
-    echo "Usage: airdropctl {status|preflight|test-stock-cycle|load|unload|start [ask|auto|send-only]|stop|toggle|set-mode <off|ask|auto|send-only>|set-config [--name .. --dir .. --channel .. --mac .. --speed max|fast|compatible --auto-start 0|1 --load-at-boot 0|1]|ensure-radio|release-radio|browse [secs]|send [--mac ..|--to ..] [--seconds N] [--url .. | files...]|accept|decline|logs|owly|help}" >&2
+    echo "Usage: airdropctl {status|preflight|test-stock-cycle|load|unload|start [ask|auto|send-only]|stop|toggle|set-mode <off|ask|auto|send-only>|set-config [--name .. --dir .. --channel .. --mac .. --speed max|fast|compatible --auto-start 0|1 --load-at-boot 0|1]|ensure-radio|release-radio|browse [secs]|send [--mac ..|--to ..] [--seconds N] [--url .. | files...]|accept|decline|cancel-send|cancel-receive|logs|owly|help}" >&2
     exit 1
     ;;
 esac

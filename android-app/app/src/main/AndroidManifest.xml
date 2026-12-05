@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Only this app (same signature) and root/system may send control broadcasts to the receiver. -->
+    <permission
+        android:name="com.th0rgal.razrairdrop.permission.CONTROL"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.th0rgal.razrairdrop.permission.CONTROL" />
+
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <!-- Dynamic Island overlay pill (grant via appops set SYSTEM_ALERT_WINDOW allow) -->
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:allowBackup="false"
@@ -88,16 +92,20 @@
         <!-- Receives state & incoming Ask-mode notifications from airdropd + notification actions -->
         <receiver
             android:name=".AirDropBroadcastReceiver"
-            android:exported="true">
+            android:exported="true"
+            android:permission="com.th0rgal.razrairdrop.permission.CONTROL">
             <intent-filter>
                 <action android:name="com.th0rgal.razrairdrop.ACTION_STATE_CHANGED" />
                 <action android:name="com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST" />
                 <action android:name="com.th0rgal.razrairdrop.ACTION_ACCEPT_REQUEST" />
                 <action android:name="com.th0rgal.razrairdrop.ACTION_DECLINE_REQUEST" />
+                <action android:name="com.th0rgal.razrairdrop.ACTION_CANCEL_RECEIVE" />
+                <action android:name="com.th0rgal.razrairdrop.ACTION_CANCEL_SEND" />
                 <!-- Dynamic Island demo/test: adb shell am broadcast -a ACTION_DEMO_ISLAND -e stage ask|transfer|done|hide -->
                 <action android:name="com.th0rgal.razrairdrop.ACTION_DEMO_ISLAND" />
                 <!-- Auto-mode receive progress from airdropd: stage=transfer|done|hide -->
                 <action android:name="com.th0rgal.razrairdrop.ACTION_TRANSFER_PROGRESS" />
+                <action android:name="com.th0rgal.razrairdrop.ACTION_SEND_PROGRESS" />
             </intent-filter>
         </receiver>
 

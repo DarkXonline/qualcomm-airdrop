@@ -44,15 +44,46 @@ class AirDropTransferService : Service() {
         private const val EXTRA_FILE_PATHS = "file_paths"
         private const val EXTRA_URL = "url"
         private const val EXTRA_STAGING_DIR = "staging_dir"
+        private const val EXTRA_CONVERT_MOTION_PHOTOS = "convert_motion_photos"
+
+        /** True while an outgoing transfer is in flight (lets progress broadcasts update the island). */
+        @Volatile var isRunning: Boolean = false
+            private set
+
+        /** True once the user requested cancellation for the current outgoing transfer. */
+        @Volatile var cancelRequested: Boolean = false
+            private set
+
+        @Volatile private var activeHistoryId: String? = null
+
+        fun requestCancel(context: Context, historyId: String? = null, runCtlAsync: Boolean = true) {
+            val appCtx = context.applicationContext
+            AirDropController.attach(appCtx)
+            cancelRequested = true
+            val targetId = historyId ?: activeHistoryId ?: HistoryStore.latestActiveOutgoing(appCtx)?.id
+            if (targetId != null) {
+                HistoryStore.markCancelled(appCtx, targetId)
+            }
+            AirDropIsland.hideSend(appCtx)
+            if (runCtlAsync) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching { AirDropController.cancelSend() }
+                }
+            }
+        }
 
         fun startSend(
             context: Context,
             peer: AirDropPeer,
             filePaths: List<String>,
             stagingDir: File?,
+            convertMotionPhotos: Boolean? = null,
         ) {
             val intent = buildBaseIntent(context, peer, stagingDir).apply {
                 putStringArrayListExtra(EXTRA_FILE_PATHS, ArrayList(filePaths))
+                if (convertMotionPhotos != null) {
+                    putExtra(EXTRA_CONVERT_MOTION_PHOTOS, convertMotionPhotos)
+                }
             }
             context.startForegroundService(intent)
         }
@@ -88,7 +119,7 @@ class AirDropTransferService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        ensureChannel()
+        AirDropIsland.ensureChannels(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -119,51 +150,100 @@ class AirDropTransferService : Service() {
 
         val filePaths = intent.getStringArrayListExtra(EXTRA_FILE_PATHS)
         val url = intent.getStringExtra(EXTRA_URL)
-
-        val displayName = peerName.ifBlank { peerMac ?: peerId }
-        startFg("Sending to $displayName\u2026")
-
-        // Show Dynamic Island compact pill if overlay permission is granted
-        val island = AirDropIslandOverlay.get(applicationContext)
-        if (island.hasOverlayPermission()) {
-            island.show(
-                AirDropIslandOverlay.IslandData(
-                    sender = displayName,
-                    stage = AirDropIslandOverlay.Stage.TRANSFER,
-                    detail = "Sending to $displayName\u2026",
-                    progress = -1,
-                )
-            )
+        val convertOverride = if (intent.hasExtra(EXTRA_CONVERT_MOTION_PHOTOS)) {
+            intent.getBooleanExtra(EXTRA_CONVERT_MOTION_PHOTOS, true)
+        } else {
+            null
         }
 
+        val displayName = peerName.ifBlank { peerMac ?: peerId }
+        val what = when {
+            url != null -> url
+            filePaths != null && filePaths.size == 1 -> File(filePaths[0]).name
+            filePaths != null -> "${filePaths.size} items"
+            else -> "AirDrop"
+        }
+        AirDropController.attach(applicationContext)
+        cancelRequested = false
+        isRunning = true
+        startFg(AirDropIsland.buildSending(this, displayName, what))
+
+        // History entry for this outgoing transfer (progress is filled in by airdropd broadcasts).
+        val historyId = "out-${System.currentTimeMillis()}"
+        activeHistoryId = historyId
+        val sentFiles = filePaths.orEmpty().map { p ->
+            val f = File(p)
+            HistoryFile(f.name, null, runCatching { f.length() }.getOrDefault(0L))
+        }
+        HistoryStore.upsert(applicationContext, historyId, {
+            HistoryEntry(
+                id = historyId, incoming = false,
+                peer = AirDropIsland.cleanPeer(displayName).ifBlank { displayName },
+                title = sentFiles.firstOrNull()?.name ?: (url ?: "AirDrop"),
+                files = sentFiles,
+                total = sentFiles.sumOf { it.size },
+                detail = "Looking for device…",
+            )
+        }) { it }
+
         scope.launch {
-            val result = when {
-                filePaths != null -> AirDropController.sendFiles(peer, filePaths)
-                url != null -> AirDropController.sendUrl(peer, url)
-                else -> SendResult(false, "No payload")
-            }
-
-            // Clean up staging dir now that transfer is complete
-            runCatching { stagingDir?.deleteRecursively() }
-            runCatching { AirDropController.releaseRadio() }
-
-            // Update Dynamic Island to done/failed
-            if (island.hasOverlayPermission()) {
-                if (result.ok) {
-                    island.show(
-                        AirDropIslandOverlay.IslandData(
-                            sender = displayName,
-                            stage = AirDropIslandOverlay.Stage.DONE,
-                            detail = "Sent to $displayName",
-                            progress = 100,
+            var liveTempDir: File? = null
+            val result = try {
+                when {
+                    cancelRequested -> SendResult(false, "Cancelled")
+                    filePaths != null -> {
+                        val prep = LivePhotoEncoder.prepareOutgoingPaths(
+                            applicationContext,
+                            filePaths,
+                            convertOverride = convertOverride,
                         )
-                    )
-                } else {
-                    island.hide()
+                        liveTempDir = prep.tempDir
+                        if (cancelRequested) {
+                            SendResult(false, "Cancelled")
+                        } else {
+                            if (prep.convertedCount > 0) {
+                                AirDropIsland.updateSending(
+                                    applicationContext,
+                                    displayName,
+                                    File(prep.paths.first()).name,
+                                    -1,
+                                    "Sending Live Photo…",
+                                )
+                            }
+                            AirDropController.sendFiles(peer, prep.paths)
+                        }
+                    }
+                    url != null -> AirDropController.sendUrl(peer, url)
+                    else -> SendResult(false, "No payload")
                 }
+            } finally {
+                // Clean up staging & live-photo temp dirs now that transfer is complete
+                runCatching { liveTempDir?.deleteRecursively() }
+                runCatching { stagingDir?.deleteRecursively() }
+                runCatching { AirDropController.releaseRadio() }
             }
 
-            updateNotificationDone(displayName, result)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            }
+            val wasCancelled = cancelRequested
+            if (activeHistoryId == historyId) activeHistoryId = null
+            isRunning = false
+            if (wasCancelled) {
+                HistoryStore.upsert(applicationContext, historyId, { HistoryEntry(historyId, false, displayName, what) }) {
+                    it.copy(status = HistoryEntry.Status.CANCELLED, detail = "")
+                }
+                AirDropIsland.hideSend(applicationContext)
+            } else {
+                HistoryStore.upsert(applicationContext, historyId, { HistoryEntry(historyId, false, displayName, what) }) {
+                    it.copy(
+                        status = if (result.ok) HistoryEntry.Status.DONE else HistoryEntry.Status.FAILED,
+                        progress = if (result.ok) 100 else it.progress,
+                        detail = if (result.ok) "" else result.message.take(160),
+                    )
+                }
+                AirDropIsland.showSent(applicationContext, displayName, result.ok, result.message)
+            }
             stopSelf(startId)
         }
 
@@ -171,6 +251,7 @@ class AirDropTransferService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         super.onDestroy()
         scope.cancel()
         job.cancel()
@@ -178,57 +259,11 @@ class AirDropTransferService : Service() {
 
     // ── Notification helpers ──────────────────────────────────────────────────
 
-    private fun ensureChannel() {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        val ch = NotificationChannel(
-            CHANNEL_ID,
-            "AirDrop Transfer Progress",
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = "Live transfer progress for outgoing AirDrop sends"
-            setShowBadge(false)
-        }
-        nm.createNotificationChannel(ch)
-    }
-
-    private fun startFg(contentText: String) {
-        val notif = buildProgressNotif(contentText, ongoing = true)
+    private fun startFg(notif: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            startForeground(AirDropIsland.NOTIF_SEND, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
-            startForeground(NOTIF_ID, notif)
+            startForeground(AirDropIsland.NOTIF_SEND, notif)
         }
-    }
-
-    private fun updateNotificationDone(displayName: String, result: SendResult) {
-        if (ContextCompat.checkSelfPermission(
-                this, Manifest.permission.POST_NOTIFICATIONS
-            ) != PackageManager.PERMISSION_GRANTED
-        ) return
-        val text = if (result.ok) "Sent to $displayName" else "Failed: ${result.message.take(80)}"
-        val notif = buildProgressNotif(text, ongoing = false)
-        NotificationManagerCompat.from(this).notify(NOTIF_ID, notif)
-    }
-
-    private fun buildProgressNotif(contentText: String, ongoing: Boolean): Notification {
-        val tapIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java).addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            ),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_qs_airdrop)
-            .setContentTitle("AirDrop")
-            .setContentText(contentText)
-            .setOngoing(ongoing)
-            .setOnlyAlertOnce(true)
-            .setProgress(0, 0, ongoing)        // indeterminate while in-flight
-            .setContentIntent(tapIntent)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .build()
     }
 }

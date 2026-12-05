@@ -1,24 +1,22 @@
 package com.th0rgal.razrairdrop
 
-import android.Manifest
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.media.AudioAttributes
-import android.media.RingtoneManager
 import android.util.Log
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.io.File
 
+/**
+ * Receives state / incoming-request / transfer-progress events from the root
+ * airdropd daemon (sent with `am broadcast` as root) and the Accept / Decline
+ * actions from our own notifications.
+ *
+ * The receiver is protected by a signature-level permission, so other apps can
+ * not spoof "accept" or fake transfer events.
+ */
 class AirDropBroadcastReceiver : BroadcastReceiver() {
 
     companion object {
@@ -27,32 +25,48 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
         const val ACTION_INCOMING_REQUEST = "com.th0rgal.razrairdrop.ACTION_INCOMING_REQUEST"
         const val ACTION_ACCEPT_REQUEST = "com.th0rgal.razrairdrop.ACTION_ACCEPT_REQUEST"
         const val ACTION_DECLINE_REQUEST = "com.th0rgal.razrairdrop.ACTION_DECLINE_REQUEST"
+        const val ACTION_CANCEL_RECEIVE = "com.th0rgal.razrairdrop.ACTION_CANCEL_RECEIVE"
+        const val ACTION_CANCEL_SEND = "com.th0rgal.razrairdrop.ACTION_CANCEL_SEND"
         const val ACTION_DEMO_ISLAND = "com.th0rgal.razrairdrop.ACTION_DEMO_ISLAND"
-        /** Broadcast by airdropd for auto-mode receiving (stage=transfer|done|hide). */
+        /** Receive progress from airdropd (stage=transfer|done|failed|withdrawn|declined|cancelled|hide). */
         const val ACTION_TRANSFER_PROGRESS = "com.th0rgal.razrairdrop.ACTION_TRANSFER_PROGRESS"
-        private const val CHANNEL_ID = "airdrop_incoming"
-        private const val NOTIF_ID = 8771
+        /** Send progress from airdropd (stage=preparing|asking|sending|done|declined|cancelled|failed). */
+        const val ACTION_SEND_PROGRESS = "com.th0rgal.razrairdrop.ACTION_SEND_PROGRESS"
+
+        @Volatile private var cancelledReceiveId: String? = null
+        @Volatile private var receiveCancelGraceUntil: Long = 0L
+
+        /** Immediately cancel any active incoming transfer and mark its History entry cancelled. */
+        fun cancelReceiveNow(context: Context, entryId: String? = null) {
+            val appCtx = context.applicationContext
+            AirDropController.attach(appCtx)
+            val targetId = entryId ?: HistoryStore.latestActiveIncoming(appCtx)?.id
+            cancelledReceiveId = targetId
+            receiveCancelGraceUntil = System.currentTimeMillis() + 3_000L
+            if (targetId != null) {
+                HistoryStore.markCancelled(appCtx, targetId)
+            }
+            AirDropIsland.hideReceive(appCtx)
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { AirDropController.cancelReceive(appCtx) }
+            }
+        }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         val appCtx = context.applicationContext
+        AirDropController.attach(appCtx)
         when (intent.action) {
             ACTION_STATE_CHANGED -> {
-                val cached = AirDropController.readCachedState()
-                if (cached != null) {
-                    AirDropBleWake.setDiscoverableActive(appCtx, cached.discoverable)
-                    if (cached.pendingRequest.isBlank()) {
-                        NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
-                    }
+                val json = intent.getStringExtra("state")
+                val state = json?.let { AirDropController.cacheStateJson(it) }
+                if (state != null) {
+                    onState(appCtx, state)
                 } else {
                     val pending = goAsync()
                     CoroutineScope(Dispatchers.IO).launch {
                         try {
-                            val state = AirDropController.getStatus()
-                            AirDropBleWake.setDiscoverableActive(appCtx, state.discoverable)
-                            if (state.pendingRequest.isBlank()) {
-                                NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
-                            }
+                            onState(appCtx, AirDropController.getStatus())
                         } finally {
                             pending.finish()
                         }
@@ -60,111 +74,88 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
                 }
                 AirDropController.requestTileSync(appCtx)
             }
+
             ACTION_INCOMING_REQUEST -> {
-                val summary = intent.getStringExtra("summary")
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "Incoming AirDrop transfer"
+                val summary = intent.getStringExtra("summary")?.takeIf { it.isNotBlank() } ?: "Incoming AirDrop transfer"
                 Log.i(TAG, "Incoming AirDrop request: $summary")
-                val (parsedSender, parsedFile) = formatIncomingParts(summary)
-                val island = AirDropIslandOverlay.get(appCtx)
-                if (island.hasOverlayPermission()) {
-                    island.show(
-                        AirDropIslandOverlay.IslandData(
-                            sender = parsedSender,
-                            fileName = parsedFile,
-                            stage = AirDropIslandOverlay.Stage.ASK,
-                        )
-                    )
-                } else {
-                    showIncomingNotification(appCtx, summary)
-                }
+                AirDropIsland.showAsk(appCtx, AirDropIsland.parseSummary(summary))
                 AirDropController.requestTileSync(appCtx)
             }
+
+            ACTION_TRANSFER_PROGRESS -> onReceiveProgress(appCtx, intent)
+
+            ACTION_SEND_PROGRESS -> onSendProgress(appCtx, intent)
+
             ACTION_DEMO_ISLAND -> {
-                val stage = when (intent.getStringExtra("stage")?.lowercase()) {
-                    "ask"      -> AirDropIslandOverlay.Stage.ASK
-                    "transfer" -> AirDropIslandOverlay.Stage.TRANSFER
-                    "done"     -> AirDropIslandOverlay.Stage.DONE
-                    "hide"     -> AirDropIslandOverlay.Stage.HIDDEN
-                    else       -> AirDropIslandOverlay.Stage.HIDDEN
-                }
-                val demoProgress = intent.getIntExtra("progress", -1)
-                val demoDetail   = intent.getStringExtra("detail").orEmpty()
-                Log.i(TAG, "Demo island stage=$stage progress=$demoProgress detail=$demoDetail")
-                val island = AirDropIslandOverlay.get(appCtx)
-                if (stage == AirDropIslandOverlay.Stage.HIDDEN) {
-                    island.hide()
-                } else {
-                    island.show(
-                        AirDropIslandOverlay.IslandData(
-                            sender   = "Thomas's iPhone",
-                            fileName = "photo.jpg",
-                            stage    = stage,
-                            detail   = demoDetail.ifBlank {
-                                if (stage == AirDropIslandOverlay.Stage.TRANSFER) "Receiving…" else ""
-                            },
-                            progress = demoProgress,
-                        )
-                    )
+                val p = intent.getIntExtra("progress", 42)
+                val d = intent.getStringExtra("detail").orEmpty()
+                when (intent.getStringExtra("stage")?.lowercase()) {
+                    "ask" -> AirDropIsland.showAsk(appCtx, AirDropIsland.parseSummary("\"Thomas\" (\"iPhone\") wants to send: photo.jpg"))
+                    "transfer" -> AirDropIsland.showReceiving(appCtx, "Thomas", "photo.jpg", p, d.ifBlank { "47 MB / 111 MB" })
+                    "send" -> AirDropIsland.updateSending(appCtx, "iPhone", "video.mov", p, d.ifBlank { "47 MB / 111 MB" })
+                    "done" -> AirDropIsland.showReceived(appCtx, "Thomas", "photo.jpg", ok = true)
+                    "hide_send" -> AirDropIsland.hideSend(appCtx)
+                    else -> {
+                        AirDropIsland.hideReceive(appCtx)
+                        AirDropIsland.hideSend(appCtx)
+                    }
                 }
             }
-            ACTION_TRANSFER_PROGRESS -> {
-                // Fired by airdropd for auto-mode/ask-accept receiving.
-                // Drives the Dynamic Island through transfer → done → hide without user input.
-                val stage    = intent.getStringExtra("stage")?.lowercase() ?: "hide"
-                val sender   = intent.getStringExtra("sender")?.takeIf { it.isNotBlank() } ?: "Unknown"
-                val file     = intent.getStringExtra("file")?.takeIf { it.isNotBlank() } ?: "file"
-                val progress = intent.getIntExtra("progress", -1)
-                val detail   = intent.getStringExtra("detail").orEmpty()
-                Log.i(TAG, "Transfer progress: stage=$stage sender=$sender file=$file pct=$progress detail=$detail")
-                val island = AirDropIslandOverlay.get(appCtx)
-                when (stage) {
-                    "transfer" -> if (island.hasOverlayPermission()) {
-                        island.show(
-                            AirDropIslandOverlay.IslandData(
-                                sender   = sender,
-                                fileName = file,
-                                stage    = AirDropIslandOverlay.Stage.TRANSFER,
-                                detail   = detail,
-                                progress = progress,
-                            )
-                        )
-                    }
-                    "done" -> if (island.hasOverlayPermission()) {
-                        island.show(
-                            AirDropIslandOverlay.IslandData(
-                                sender   = sender,
-                                fileName = file,
-                                stage    = AirDropIslandOverlay.Stage.DONE,
-                                detail   = detail,
-                                progress = 100,
-                            )
-                        )
-                    }
-                    else -> island.hide()  // "hide" or unknown
-                }
-            }
+
             ACTION_ACCEPT_REQUEST -> {
-                Log.i(TAG, "User tapped Accept on incoming AirDrop notification")
+                Log.i(TAG, "User accepted incoming AirDrop")
+                // Flip the live activity to "receiving" immediately; airdropd then drives progress -> done.
+                AirDropIsland.showReceiving(appCtx, null, null, -1, "")
                 val pending = goAsync()
-                NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         val ok = AirDropController.acceptIncoming(appCtx)
-                        Log.i(TAG, "acceptIncoming result=$ok")
+                        if (!ok) AirDropIsland.showReceived(appCtx, null, null, ok = false, detail = "The request is no longer available")
                     } finally {
                         pending.finish()
                     }
                 }
             }
+
             ACTION_DECLINE_REQUEST -> {
-                Log.i(TAG, "User tapped Decline on incoming AirDrop notification")
+                Log.i(TAG, "User declined incoming AirDrop")
+                AirDropIsland.hideReceive(appCtx)
                 val pending = goAsync()
-                NotificationManagerCompat.from(appCtx).cancel(NOTIF_ID)
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        val ok = AirDropController.declineIncoming(appCtx)
-                        Log.i(TAG, "declineIncoming result=$ok")
+                        AirDropController.declineIncoming(appCtx)
+                    } finally {
+                        pending.finish()
+                    }
+                }
+            }
+
+            ACTION_CANCEL_RECEIVE -> {
+                Log.i(TAG, "User cancelled incoming AirDrop")
+                val targetId = HistoryStore.latestActiveIncoming(appCtx)?.id
+                cancelledReceiveId = targetId
+                receiveCancelGraceUntil = System.currentTimeMillis() + 3_000L
+                if (targetId != null) {
+                    HistoryStore.markCancelled(appCtx, targetId)
+                }
+                AirDropIsland.hideReceive(appCtx)
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        AirDropController.cancelReceive(appCtx)
+                    } finally {
+                        pending.finish()
+                    }
+                }
+            }
+
+            ACTION_CANCEL_SEND -> {
+                Log.i(TAG, "User cancelled outgoing AirDrop")
+                AirDropTransferService.requestCancel(appCtx, runCtlAsync = false)
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        AirDropController.cancelSend()
                     } finally {
                         pending.finish()
                     }
@@ -173,110 +164,147 @@ class AirDropBroadcastReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun showIncomingNotification(context: Context, summary: String) {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-        val audioAttrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "Incoming AirDrop Transfers",
-            NotificationManager.IMPORTANCE_HIGH,
-        ).apply {
-            description = "Prompts to accept or decline incoming AirDrop transfers in Ask mode"
-            enableVibration(true)
-            setSound(soundUri, audioAttrs)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-        }
-        nm.createNotificationChannel(channel)
+    // ── Receiving ──────────────────────────────────────────────────────────────
 
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            Log.w(TAG, "POST_NOTIFICATIONS permission not granted; cannot show incoming request popup")
+    private fun onReceiveProgress(ctx: Context, intent: Intent) {
+        val stage = intent.getStringExtra("stage")?.lowercase() ?: "hide"
+        val sender = AirDropIsland.cleanSender(intent.getStringExtra("sender"))
+        val file = intent.getStringExtra("file").orEmpty()
+        val progress = intent.getIntExtra("progress", -1)
+        val detail = intent.getStringExtra("detail").orEmpty()
+        val bytes = intent.getLongExtra("bytes", 0L)
+        val total = intent.getLongExtra("total", 0L)
+        val auto = intent.getStringExtra("mode") == "auto"
+        val token = intent.getStringExtra("token").orEmpty().ifBlank { "rx-${System.currentTimeMillis() / 60_000}" }
+        val id = "in-$token"
+        Log.i(TAG, "Receive: stage=$stage sender=$sender file=$file pct=$progress bytes=$bytes/$total auto=$auto")
+
+        fun create() = HistoryEntry(id = id, incoming = true, peer = sender.ifBlank { "Someone nearby" }, title = file.ifBlank { "File" })
+
+        val suppressedByCancel =
+            (cancelledReceiveId != null && id == cancelledReceiveId) ||
+                (cancelledReceiveId == null && System.currentTimeMillis() < receiveCancelGraceUntil)
+
+        when (stage) {
+            "transfer" -> {
+                if (suppressedByCancel) return
+                HistoryStore.upsert(ctx, id, ::create) {
+                    it.copy(status = HistoryEntry.Status.ACTIVE, progress = progress, bytes = bytes, total = total, detail = detail)
+                }
+                // Same live island + progress in Ask and Auto-accept mode.
+                AirDropIsland.showReceiving(ctx, sender, file, progress, detail)
+            }
+            "done" -> {
+                val paths = intent.getStringExtra("paths").orEmpty().lines().map { it.trim() }.filter { it.isNotEmpty() }
+                val files = paths.map { p -> HistoryFile(File(p).name, p, runCatching { File(p).length() }.getOrDefault(0L)) }
+                HistoryStore.upsert(ctx, id, ::create) {
+                    it.copy(
+                        status = HistoryEntry.Status.DONE, progress = 100,
+                        files = files.ifEmpty { it.files },
+                        title = files.firstOrNull()?.name ?: it.title,
+                        bytes = maxOf(bytes, it.bytes), total = maxOf(bytes, it.total), detail = "",
+                    )
+                }
+                AirDropIsland.showReceived(ctx, sender, file, ok = true)
+                if (MotionPhotoConverter.mightContainLivePhoto(ctx, paths, id)) {
+                    val pending = goAsync()
+                    CoroutineScope(Dispatchers.IO).launch {
+                        try {
+                            val res = MotionPhotoConverter.convertReceived(ctx, paths, id)
+                            if (res != null && res.convertedFiles.isNotEmpty()) {
+                                HistoryStore.upsert(ctx, id, ::create) {
+                                    it.copy(
+                                        status = HistoryEntry.Status.DONE,
+                                        progress = 100,
+                                        files = res.convertedFiles,
+                                        title = res.convertedFiles.firstOrNull()?.name ?: it.title,
+                                        detail = "Motion Photo",
+                                    )
+                                }
+                                res.consumedPartnerId?.let { partnerId ->
+                                    HistoryStore.remove(ctx, partnerId)
+                                }
+                            }
+                        } finally {
+                            pending.finish()
+                        }
+                    }
+                }
+            }
+            "failed" -> {
+                if (suppressedByCancel) {
+                    AirDropIsland.hideReceive(ctx)
+                    return
+                }
+                HistoryStore.upsert(ctx, id, ::create) { it.copy(status = HistoryEntry.Status.FAILED, detail = detail) }
+                AirDropIsland.showReceived(ctx, sender, file, ok = false, detail = detail)
+            }
+            "withdrawn", "declined", "cancelled" -> {
+                HistoryStore.get(ctx, id)?.let {
+                    HistoryStore.upsert(ctx, id, ::create) { e ->
+                        e.copy(status = HistoryEntry.Status.CANCELLED, detail = if (stage == "cancelled") "" else stage)
+                    }
+                }
+                AirDropIsland.hideReceive(ctx)
+            }
+            else -> AirDropIsland.hideReceive(ctx)
+        }
+    }
+
+    // ── Sending ────────────────────────────────────────────────────────────────
+
+    private fun onSendProgress(ctx: Context, intent: Intent) {
+        val stage = intent.getStringExtra("stage")?.lowercase() ?: return
+        val peer = AirDropIsland.cleanPeer(intent.getStringExtra("peer"))
+        val file = intent.getStringExtra("file").orEmpty()
+        val progress = intent.getIntExtra("progress", -1)
+        val detail = intent.getStringExtra("detail").orEmpty()
+        val bytes = intent.getLongExtra("bytes", 0L)
+        val total = intent.getLongExtra("total", 0L)
+        Log.i(TAG, "Send: stage=$stage peer=$peer pct=$progress $bytes/$total")
+        if (stage == "cancelled" || AirDropTransferService.cancelRequested) {
+            HistoryStore.latestActiveOutgoing(ctx)?.let { HistoryStore.markCancelled(ctx, it.id) }
+            AirDropIsland.hideSend(ctx)
             return
         }
-
-        // Parse "sender" vs "file" from summary like "Thomas's iPhone wants to share photo.jpg"
-        // The airdropd summary is typically "<Name> wants to share <file>" or similar.
-        val (notifTitle, notifBody) = formatIncomingTitle(summary)
-
-        val openIntent = PendingIntent.getActivity(
-            context,
-            0,
-            Intent(context, MainActivity::class.java).addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            ),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val acceptIntent = PendingIntent.getBroadcast(
-            context,
-            1,
-            Intent(context, AirDropBroadcastReceiver::class.java).setAction(ACTION_ACCEPT_REQUEST),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val declineIntent = PendingIntent.getBroadcast(
-            context,
-            2,
-            Intent(context, AirDropBroadcastReceiver::class.java).setAction(ACTION_DECLINE_REQUEST),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_qs_airdrop)
-            .setContentTitle(notifTitle)
-            .setContentText(notifBody)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(notifBody))
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setOnlyAlertOnce(false)
-            .setAutoCancel(false)   // keep alive until user acts
-            .setContentIntent(openIntent)
-            // Decline first (destructive), Accept second (affirmative) — mirrors Apple HIG order
-            .addAction(0, "Decline", declineIntent)
-            .addAction(0, "Accept", acceptIntent)
-            .build()
-
-        NotificationManagerCompat.from(context).notify(NOTIF_ID, notif)
+        val entry = HistoryStore.latestActiveOutgoing(ctx)
+        if (entry != null) {
+            HistoryStore.upsert(ctx, entry.id, { entry }) {
+                it.copy(
+                    peer = peer.ifBlank { it.peer },
+                    progress = if (stage == "done") 100 else progress,
+                    bytes = bytes, total = total,
+                    detail = when (stage) {
+                        "preparing" -> "Looking for device…"
+                        "asking" -> "Waiting for acceptance…"
+                        else -> detail
+                    },
+                )
+            }
+        }
+        // While the send service runs, keep its foreground notification (and island) live.
+        if (AirDropTransferService.isRunning) {
+            when (stage) {
+                "preparing" -> AirDropIsland.updateSending(ctx, peer, file, -1, "Looking for device…")
+                "asking" -> AirDropIsland.updateSending(ctx, peer, file, -1, "Waiting for acceptance…")
+                "sending" -> AirDropIsland.updateSending(ctx, peer, file, progress, detail)
+                else -> Unit // final state is posted by the service when owly returns
+            }
+        }
     }
 
-    /**
-     * Parse the airdropd summary string into a heads-up title + body that mirror Apple's style:
-     *   Title: `"Thomas's iPhone" would like to share`
-     *   Body:  the file name / description, or the full summary if parsing fails
-     */
-    private fun formatIncomingTitle(summary: String): Pair<String, String> {
-        val (sender, file) = formatIncomingParts(summary)
-        return "\u201c$sender\u201d would like to share" to file
-    }
-
-    /**
-     * Returns (sender, fileName) for use in both notification and island overlay.
-     */
-    private fun formatIncomingParts(summary: String): Pair<String, String> {
-        // Try to split on common airdropd patterns:
-        //  "Thomas's iPhone wants to share photo.jpg"
-        //  "photo.jpg from Thomas's iPhone"
-        //  "Incoming from Thomas's iPhone: photo.jpg"
-        val wantsTo = Regex("""^(.+?)\s+wants?\s+to\s+share\s+(.+)$""", RegexOption.IGNORE_CASE)
-        val fromColon = Regex("""^[Ii]ncoming\s+from\s+(.+?):\s+(.+)$""")
-        val fileFrom = Regex("""^(.+?)\s+from\s+(.+)$""", RegexOption.IGNORE_CASE)
-
-        wantsTo.find(summary)?.let { m ->
-            return m.groupValues[1].trim() to m.groupValues[2].trim()
+    private fun onState(context: Context, state: AirDropState) {
+        AirDropBleWake.setDiscoverableActive(context, state.discoverable)
+        when (AirDropIsland.receiveStage) {
+            // Request withdrawn / timed out / answered elsewhere -> drop the prompt.
+            AirDropIsland.Stage.ASK -> if (state.pendingRequest.isBlank() && AirDropIsland.receiveIdleMs() > 3_000) {
+                AirDropIsland.hideReceive(context)
+            }
+            // AirDrop switched off while a transfer card was still shown.
+            AirDropIsland.Stage.TRANSFER -> if (!state.receiveRunning || !state.discoverable) {
+                AirDropIsland.hideReceive(context)
+            }
+            else -> Unit
         }
-        fromColon.find(summary)?.let { m ->
-            return m.groupValues[1].trim() to m.groupValues[2].trim()
-        }
-        fileFrom.find(summary)?.let { m ->
-            // "file from sender"
-            return m.groupValues[2].trim() to m.groupValues[1].trim()
-        }
-        // Fallback
-        return "Unknown" to summary
     }
 }
