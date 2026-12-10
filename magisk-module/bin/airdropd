@@ -415,7 +415,7 @@ check_auto_off() {
     elapsed=$((NOW_SECS - discoverable_since))
     if [ "$DISCOVERABLE_TIMEOUT_SECS" -gt 0 ] && [ "$elapsed" -ge "$DISCOVERABLE_TIMEOUT_SECS" ]; then
       log "auto-off: idle discoverable for ${elapsed}s; running set-mode off"
-      "$CTL" set-mode off >/dev/null 2>&1 || true
+      AIRDROPD_AUTO_OFF=1 "$CTL" set-mode off >/dev/null 2>&1 || true
       broadcast_state_changed
       discoverable_since=0
     fi
@@ -442,14 +442,17 @@ idle_sig() {
   printf '%s:%s:%s:%s:%s:%s' "$_drv" "$_en" "$_st" "$_rx" "$_pe" "$_er"
 }
 
-log "started pid=$$ (auto-off=${DISCOVERABLE_TIMEOUT_SECS}s)"
+log "started pid=$$ (auto-off=${DISCOVERABLE_TIMEOUT_SECS}s, on-demand)"
 tick=0
+idle_ticks=0
 last_idle_sig=""
 while true; do
   check_rx_status
   check_tx_status
   if [ "$rx_active" = "1" ] || [ "$tx_active" = "1" ] ||
-     [ -f "$RUN_DIR/standalone.pid" ] || [ -f "$RX_PID_FILE" ] || [ -f "$PENDING_FILE" ]; then
+     [ -f "$RUN_DIR/standalone.pid" ] || [ -f "$RX_PID_FILE" ] ||
+     [ -f "$RUN_DIR/send.pid" ] || [ -f "$PENDING_FILE" ]; then
+    idle_ticks=0
     if [ $((tick % 10)) -eq 0 ]; then
       refresh_state
     fi
@@ -460,9 +463,16 @@ while true; do
     sleep 0.25
   else
     _sig="$(idle_sig)"
-    if [ "$_sig" != "$last_idle_sig" ] || [ $((tick % 30)) -eq 0 ]; then
+    if [ "$_sig" != "$last_idle_sig" ]; then
       last_idle_sig="$_sig"
       refresh_state
+    fi
+    idle_ticks=$((idle_ticks + 1))
+    if [ "$idle_ticks" -ge 8 ]; then
+      log "AirDrop idle/off; exiting on-demand daemon cleanly (zero idle wakeups)"
+      rm -f "$PID_FILE"
+      refresh_state
+      exit 0
     fi
     tick=$((tick + 1))
     sleep 2

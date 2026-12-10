@@ -102,6 +102,7 @@ PEER_NAMES_FILE="$RUN_DIR/peer_names.tsv"
 # Only ever execute / load files shipped inside the module directory.
 KO_PATH="$MODDIR/qca_cld3_peach_v2-awdl.ko"
 OWLY_BIN="$MODDIR/bin/owly"
+DAEMON_BIN="$MODDIR/bin/airdropd"
 
 # Stock driver this build was ABI-verified against (xiaomi.eu OS3.0.307.0.WOCCNXM).
 STOCK_KO="/vendor_dlkm/lib/modules/qca_cld3_peach_v2.ko"
@@ -205,6 +206,31 @@ stop_pidfile() {
     kill -9 "$p" 2>/dev/null || true
   fi
   rm -f "$pf"
+}
+
+is_daemon_running() {
+  if p="$(read_pid "$RUN_DIR/airdropd.pid")" && [ -r "/proc/$p/cmdline" ] &&
+     tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'airdropd'; then
+    return 0
+  fi
+  return 1
+}
+
+ensure_daemon() {
+  [ -x "$DAEMON_BIN" ] || return 0
+  is_daemon_running && return 0
+  nohup "$DAEMON_BIN" </dev/null >> "$RUN_DIR/airdropd.log" 2>&1 &
+  _di=0
+  while [ "$_di" -lt 15 ]; do
+    is_daemon_running && return 0
+    sleep 0.1 2>/dev/null || sleep 1
+    _di=$((_di + 1))
+  done
+  return 0
+}
+
+stop_daemon() {
+  stop_pidfile "$RUN_DIR/airdropd.pid"
 }
 
 is_driver_loaded() {
@@ -696,10 +722,12 @@ cmd_start() {
       PREFERRED_MODE="$target_mode"
       save_config
       radio_up || { write_state; return 1; }
+      ensure_daemon
       start_receiver "$target_mode"
       ;;
     send-only)
       radio_up || { write_state; return 1; }
+      ensure_daemon
       ;;
     *)
       echo "ERROR: Invalid mode '$target_mode' (expected ask|auto|send-only)" >&2
@@ -723,6 +751,9 @@ cmd_stop() {
   save_config
   if [ "${RESTORE_ON_OFF:-0}" = "1" ] && [ "${SKIP_AUTO_RESTORE:-0}" != "1" ] && is_driver_loaded; then
     SKIP_STOP_BEFORE_UNLOAD=1 cmd_unload >/dev/null 2>&1 || true
+  fi
+  if [ "${AIRDROPD_AUTO_OFF:-0}" != "1" ] && ! read_pid "$RUN_DIR/send.pid" >/dev/null; then
+    stop_daemon
   fi
   write_state
   notify_app_state
@@ -817,8 +848,9 @@ cmd_ensure_radio() {
   if ! read_pid "$RUN_DIR/standalone.pid" >/dev/null; then
     touch "$EPHEMERAL_FLAG"
     radio_up || { write_state; return 1; }
-    write_state
   fi
+  ensure_daemon
+  write_state
 }
 
 cmd_release_radio() {
@@ -829,6 +861,10 @@ cmd_release_radio() {
       echo 0 > "$PARAMS/awdl_enable" 2>/dev/null || true
     fi
     rm -f "$PEERS_FILE"
+    if ! read_pid "$RUN_DIR/send.pid" >/dev/null && ! read_pid "$RUN_DIR/receive.pid" >/dev/null; then
+      sleep 0.3 2>/dev/null || true
+      stop_daemon
+    fi
     write_state
   fi
 }
@@ -892,6 +928,8 @@ cmd_browse() {
     stop_pidfile "$RUN_DIR/standalone.pid"
     echo 0 > "$PARAMS/awdl_enable" 2>/dev/null || true
     rm -f "$PEERS_FILE"
+    sleep 0.3 2>/dev/null || true
+    stop_daemon
     write_state
   fi
 }
@@ -950,6 +988,7 @@ cmd_send() {
     sleep 1
   fi
 
+  ensure_daemon
   rm -f "$RUN_DIR/send.cancelled"
   out_file="$RUN_DIR/send.out.$$"
   rc=0
@@ -987,13 +1026,16 @@ cmd_send() {
   was_cancelled=0
   if [ -f "$RUN_DIR/send.cancelled" ]; then
     was_cancelled=1
-    rm -f "$RUN_DIR/send.cancelled"
+    ensure_daemon
+  rm -f "$RUN_DIR/send.cancelled"
   fi
 
   if [ "$ephemeral" = "1" ] && [ ! -f "$EPHEMERAL_FLAG" ] && [ "$RECEIVE_MODE" = "off" ]; then
     stop_pidfile "$RUN_DIR/standalone.pid"
     echo 0 > "$PARAMS/awdl_enable" 2>/dev/null || true
     rm -f "$PEERS_FILE"
+    sleep 0.3 2>/dev/null || true
+    stop_daemon
     write_state
   fi
 

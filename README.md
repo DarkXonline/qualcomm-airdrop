@@ -12,7 +12,7 @@ This fork extends [`Th0rgal/qualcomm-airdrop`](https://github.com/Th0rgal/qualco
 
 | Device | SoC / Wi-Fi Chip | OS / Kernel | Status | Notes |
 |---|---|---|---|---|
-| **Xiaomi 15** (`dada`) | SM8750 / WCN7851 (`peach_v2`, `5.2.1.119O`) | HyperOS 3 (`xiaomi.eu OS3.0.307.0.WOCCNXM`, `6.6.118`) | ✅ Working | [Prebuilt v1.9.0 release](../../releases) — HyperOS Super Island, Live↔Motion Photos, Cancel |
+| **Xiaomi 15** (`dada`) | SM8750 / WCN7851 (`peach_v2`, `5.2.1.119O`) | HyperOS 3 (`xiaomi.eu OS3.0.307.0.WOCCNXM`, `6.6.118`) | ✅ Working | [Prebuilt v1.9.1 release](../../releases) — HyperOS Super Island, Live↔Motion Photos, Cancel |
 | **Motorola Razr 60 Ultra** (`leap_geuw`) | SM8750 / WCN7851 (`peach_v2`, `5.2.1.114E`) | Android 15 (`6.6.46`) | ✅ Working | Upstream [`Th0rgal/qualcomm-airdrop`](https://github.com/Th0rgal/qualcomm-airdrop) (`v1.0.0`) |
 | *Your Qualcomm phone* | *WCN6855 / WCN7850 / WCN7851 (`qcacld-3.0`)* | *Android 13–16* | 🧪 Untested | Run Gate 0 below & adapt patches |
 
@@ -28,7 +28,7 @@ This fork extends [`Th0rgal/qualcomm-airdrop`](https://github.com/Th0rgal/qualco
 - **Transfer History & Active Cancel:** Persistent history screen with thumbnails (via MediaStore ownership handoff, no broad storage permissions), open/folder actions, and a one-tap Cancel button on in-flight transfers.
 - **Live Speed Profiles:** Switch between `max` (HT MCS7 65 Mbps + A-MSDU), `fast` (HT MCS4 39 Mbps + A-MSDU), and `compatible` (OFDM 6 Mbps) on the fly.
 
-See [`CHANGELOG.md`](CHANGELOG.md) for the full `v1.1.0` → `v1.9.0` revision history.
+See [`CHANGELOG.md`](CHANGELOG.md) for the full `v1.1.0` → `v1.9.1` revision history.
 
 ---
 
@@ -36,7 +36,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full `v1.1.0` → `v1.9.0` revision h
 
 > **Important:** The prebuilt `qca_cld3_peach_v2-awdl.ko` is ABI-matched specifically to `xiaomi.eu OS3.0.307.0.WOCCNXM` + kernel `6.6.118`. `airdropctl` verifies the stock driver SHA-256 before swapping and will refuse to load if your ROM/kernel differs.
 
-1. Download `xiaomi15-dada-airdrop-v1.9.0-OS3.0.307.0-k6.6.118.zip` (and optionally `xiaomi15-airdrop-v1.9.0.apk`) from [Releases](../../releases) and verify `SHA256SUMS.txt`.
+1. Download `xiaomi15-dada-airdrop-v1.9.1-OS3.0.307.0-k6.6.118.zip` (and optionally `xiaomi15-airdrop-v1.9.0.apk`) from [Releases](../../releases) and verify `SHA256SUMS.txt`.
 2. Flash the zip in **KernelSU** or **Magisk** and reboot.
 3. Install the companion APK (also bundled inside the module zip), grant **Superuser**, **Notifications**, and **Nearby Devices** permissions.
 4. *(Optional, for Super Island)* Ensure Focus Notifications / Super Island is allowed for the app if restricted by HyperOS region rules.

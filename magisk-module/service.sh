@@ -59,11 +59,9 @@ if [ -f "$MODDIR/xiaomi15-airdrop.apk" ] && [ ! -f "$CFG_DIR/.apk_installed" ]; 
   esac
 fi
 
-# 2. Start the supervisor daemon (root-only; no IPC exposed to apps)
-if [ -x "$MODDIR/bin/airdropd" ]; then
-  log "Starting airdropd"
-  nohup "$MODDIR/bin/airdropd" >> "$RUN_DIR/airdropd.log" 2>&1 &
-fi
+# 2. Supervisor daemon (airdropd) is started strictly on-demand by airdropctl
+#    whenever AirDrop starts or sends, and exits when AirDrop is Off so zero
+#    background shell loops or wakeups run while idle.
 
 # 3. Read user config (only from the root-only config dir)
 AUTO_START=0

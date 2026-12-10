@@ -5,6 +5,12 @@ Upstream `v1.0.0` (`Th0rgal/qualcomm-airdrop`) provides the original Motorola Ra
 
 ---
 
+## [v1.9.1] — On-Demand `airdropd` (Zero Idle Battery Drain)
+- **On-Demand Supervisor Lifecycle (`service.sh`, `airdropctl`, `airdropd`):**
+  - Removed unconditional boot-time startup of `airdropd` when `AUTO_START=0`.
+  - `airdropctl` now starts `airdropd` automatically when starting AirDrop (`start`, `ensure-radio`, `send`) and stops it cleanly when AirDrop turns Off or after an ephemeral send/release finishes.
+  - `airdropd` also exits cleanly after ~16 seconds of complete inactivity (and skips periodic 60s `airdropctl status` wakeups while idle), resulting in **0 wakeups and 0 RAM** whenever AirDrop is Off or the stock Wi-Fi driver is restored.
+
 ## [v1.9.0] — Mi Share-Style Super Island & History Cancel
 - **Super Island Cancel Button:** Added a Mi Share-style circular progress ring (12-o'clock clockwise blue arc on dark-gray track) wrapping a white `X` cancel button on both sending and receiving HyperOS Super Island cards, plus a standard `Cancel` action in the Android notification shade.
 - **History Page Cancel:** Active incoming and outgoing transfers on the History screen now show a red-tinted `X` cancel button directly on the row (and a **Cancel transfer** overflow menu item).
